@@ -124,6 +124,109 @@ Add one subsection to this README in the same pull request. It must contain:
 
 Do not commit `.env`, credentials, personal memory, generated databases, unrestricted local paths, benchmark output containing private data, or provider responses containing secrets. Use synthetic identities in every proof.
 
+### Evidence: speculative completion quorum with evidence isolation
+
+**Capability.** A user can ask the runtime to triple-check one objective. The graph launches three redundant
+researchers, accepts the first two successful completions, durably cancels the remaining worker, and only then
+creates a synthesis node. This is a completion quorum, not a claim that the two results agree. The synthesis and
+answer tasks can consume only their graph ancestors, so an unrelated or late result cannot enter their evidence.
+
+**Exact request.** This synthetic request was run against the local service on 18 July 2026:
+
+```json
+{
+  "tenant_id": "readme-proof",
+  "project_id": "speculative-quorum",
+  "user_id": "synthetic-user",
+  "agent_id": "assistant",
+  "prompt": "Triple-check the population of Pune."
+}
+```
+
+**Graph and ordered event trace.** The completed graph contained `spec_1 → distill`, `spec_2 → distill`,
+and `distill → answer`. `spec_3` had state `cancelled` and `result=null`. The complete ordered trace was:
+
+```text
+1  run_started
+2  graph_patched(add=[spec_1, spec_2, spec_3], reason="first frontier selected for speculative_quorum")
+3  task_started(spec_1, researcher)
+4  task_started(spec_2, researcher)
+5  task_started(spec_3, researcher)
+6  task_succeeded(spec_1)
+7  graph_patched(add=[], connect=[], cancel=[])
+8  task_succeeded(spec_2)
+9  task_cancelled(spec_3, was_running=true)
+10 graph_patched(add=[distill], connect=[spec_1→distill, spec_2→distill], cancel=[spec_3])
+11 task_started(distill, distiller)
+12 task_succeeded(distill)
+13 graph_patched(add=[answer], connect=[distill→answer])
+14 task_started(answer, answer_with_evidence)
+15 task_succeeded(answer)
+16 graph_patched(finish=true, reason="grounded answer produced")
+```
+
+The first event that mentions `distill` is sequence 10, after both winner outcomes. There is no
+`task_succeeded(spec_3)` event after its durable cancellation.
+
+**Actual final result.** The live answer was:
+
+> The population of Pune for 2026 has conflicting estimates.
+>
+> - One estimate for Pune's 2026 population is 7,888,467. This estimate is based on India census city
+>   counts via CityPopulation fallback access and World Population Review Internal Projections. In 1991,
+>   the population was 2,493,987. Pune has experienced a growth of 230,326 in the last year, representing
+>   a 3.01% annual change [https://worldpopulationreview.com/cities/india/pune].
+> - Another estimate for Pune's 2026 population is 5,945,000
+>   [https://citypopulationdata.com/city/pune-india].
+
+**Evidence and assignments.** `spec_1` and `spec_2` used agent/skill `researcher`; `distill` used
+agent/skill `distiller`; and `answer` used `answer_with_evidence`. All four completed nodes used provider
+`gemini_1` and model `gemini-2.5-flash`. `spec_3` was cancelled with no result, provider, or model. The answer
+reported seven bounded evidence items and honestly retained the two conflicting population estimates.
+
+**Adversarial failure and fix.** A same-event-loop-turn regression makes all three speculative workers finish
+together and gives `spec_3` the payload `POISONED late result`. The executor processes completed futures in
+stable node-id order: the second success commits a `task_cancelled(spec_3)` event inside the same transaction
+that adds `distill`, then the executor discards `spec_3`'s already-completed future because durable graph state
+is authoritative. `test_same_tick_poisoned_loser_result_never_enters_durable_graph` proves the poison is absent
+from node state, planner calls, and the entire SQLite event journal. The HTTP regression additionally proves it
+is absent from both the distiller and answer prompts; ancestor-scoped evidence excludes successful non-ancestors
+as well.
+
+**Fresh-checkout reproduction.** Start Ollama and a configured sibling `glc_v3`, then run S13Code and submit
+the request:
+
+```bash
+# Terminal 1:
+ollama serve
+
+# Terminal 2:
+ollama pull nomic-embed-text
+cd ../glc_v3
+uv sync --locked --dev
+set -a
+source .env
+set +a
+uv run glc serve
+
+# Terminal 3, from S13Code:
+uv sync --locked --dev
+export GLC_BASE_URL=http://127.0.0.1:8111
+export S13_GATEWAY_PROVIDER=gemini
+export S13_SANDBOX_ROOT="$PWD/sandbox"
+export S13_MAX_WORKERS=4
+uv run s13code serve
+
+curl -s http://127.0.0.1:8113/v1/agent/runs \
+  -H 'Content-Type: application/json' \
+  -d '{"tenant_id":"readme-proof","project_id":"speculative-quorum","user_id":"synthetic-user","agent_id":"assistant","prompt":"Triple-check the population of Pune."}'
+
+uv run pytest -q s13code/core/live_graph/tests/test_quorum.py \
+  tests/test_s13_nonbrowser_regressions.py -k 'quorum or ancestor'
+uv run ruff check .
+uv run pytest -q
+```
+
 ## License
 
 MIT. See `LICENSE`.
