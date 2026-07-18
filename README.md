@@ -252,6 +252,225 @@ uv run ruff check .
 uv run pytest -q
 ```
 
+### Evidence: four live capabilities and one honest limitation
+
+**Capability and verification.** A user can drive four distinct runtime behaviours and inspect each
+prompt, graph, complete ordered event trace, provider/agent assignment, evidence, and final answer: live
+graph expansion, a durable-memory round trip, a semantic document query, and an A2A waiting/resume handoff.
+Verified 18 July 2026 against a live `glc_v3` gateway with `S13_EMBEDDER=gateway` and synthetic identities
+(`tenant_id=s13-proof`, `user_id=rohan-proof`). `uv run pytest -q` produced `60 passed, 1 warning`. The
+non-browser harness received 14 completed HTTP runs out of 14; it does not score answer correctness or
+completeness. Every model-backed node in the four retained cases used provider `gemini_1` and model
+`gemini-2.5-flash`.
+
+**1 — Live expansion.** Exact request:
+
+```json
+{"tenant_id": "s13-proof", "project_id": "parallel-research", "user_id": "rohan-proof",
+ "prompt": "Find the populations of London, Paris, Berlin and tell me which two are closest in size."}
+```
+
+Graph nodes were `search_1`, `search_2`, `search_3`, `distill`, and `answer`. Edges were each search to
+`distill`, each search to `answer`, and `distill → answer`. The graph expanded from the three parallel
+search outcomes after all three arrived; `search_3` still completed first, demonstrating out-of-launch-order
+execution. Complete ordered trace:
+
+```text
+337 run_started
+338 graph_patched(add=[search_1, search_2, search_3], reason="first frontier selected for parallel_search")
+339 task_started(search_1, researcher)
+340 task_started(search_2, researcher)
+341 task_started(search_3, researcher)
+342 task_succeeded(search_3)
+343 graph_patched(add=[], connect=[], reason="")
+344 task_succeeded(search_1)
+345 graph_patched(add=[], connect=[], reason="")
+346 task_succeeded(search_2)
+347 graph_patched(add=[distill], connect=[search_1→distill, search_2→distill, search_3→distill])
+348 task_started(distill, distiller)
+349 task_succeeded(distill)
+350 graph_patched(add=[answer], connect=[distill→answer, search_1→answer, search_2→answer, search_3→answer])
+351 task_started(answer, answer_with_evidence)
+352 task_succeeded(answer)
+353 graph_patched(finish=true, reason="grounded answer produced")
+```
+
+Assignments: `search_1/2/3` = agent/skill `researcher`, `distill` = agent/skill `distiller`, and `answer` =
+agent/skill `answer_with_evidence`; all five used `gemini_1` / `gemini-2.5-flash`. Evidence: `distill`
+produced `London 9,800,000; Paris 2,059,821; Berlin 3,775,697; Paris and Berlin are closest in size`, while
+`answer` reported `evidence_count=10`. Final answer exactly as delivered:
+
+```text
+The populations of the cities are:
+*   **London:** 9,800,000 (as of September
+```
+
+**2 — Durable-memory round trip.** The write and read were separate runs in the same persisted SQLite
+scope (`project_id=birthday`). Exact write prompt:
+
+```text
+My mom's birthday is 15 May 2026. Remember that and give me a calendar reminder for two weeks before and on the day.
+```
+
+Write graph nodes were `recall`, `remember`, `reminder`, and `answer`; edges were `recall → answer`,
+`remember → reminder`, `remember → answer`, and `reminder → answer`. Complete ordered write trace:
+
+```text
+234 run_started
+235 graph_patched(add=[recall, remember], reason="first frontier selected for birthday_reminder")
+236 task_started(recall, memory_recall)
+237 task_started(remember, remember_explicit_fact)
+238 task_succeeded(recall)
+239 graph_patched(add=[], connect=[], reason="")
+240 task_succeeded(remember, record_id=mem_437c9ea74b62449faa223979ebbad88e)
+241 graph_patched(add=[reminder], connect=[remember→reminder], reason="explicit fact is durable; create calendar artifacts")
+242 task_started(reminder, calendar_writer/create_reminder)
+243 task_succeeded(reminder)
+244 graph_patched(add=[answer], connect=[recall→answer, remember→answer, reminder→answer])
+245 task_started(answer, answer_with_evidence)
+246 task_succeeded(answer)
+247 graph_patched(finish=true, reason="grounded answer produced")
+```
+
+Safe rendering of the write final answer (the provider response stopped inside a machine-local artifact URI,
+which is redacted rather than committed):
+
+```text
+You told me that your mom's birthday is 15 May 2026 [api://agent/runs].
+
+I have created calendar reminders for two weeks before (May 1, 2026) and on the day of her birthday
+(May 15, 2026) [run://run-0ad50a4fc102/answer, <machine-local file URI redacted; response truncated here>
+```
+
+Exact read prompt in the later run: `When is mom's birthday?` The read graph contained `recall → answer`.
+Complete ordered read trace:
+
+```text
+248 run_started
+249 graph_patched(add=[recall], reason="first frontier selected for memory")
+250 task_started(recall, memory_recall)
+251 task_succeeded(recall, includes_record_id=mem_437c9ea74b62449faa223979ebbad88e)
+252 graph_patched(add=[answer], connect=[recall→answer], reason="authorized retrieval completed")
+253 task_started(answer, answer_with_evidence)
+254 task_succeeded(answer)
+255 graph_patched(finish=true, reason="grounded answer produced")
+```
+
+Assignments in the write run: `recall` = agent/skill `memory_recall`, `remember` = agent/skill
+`remember_explicit_fact`, and `reminder` = agent `calendar_writer` / skill `create_reminder`, all with no
+model provider; `answer` = `answer_with_evidence` on `gemini_1` / `gemini-2.5-flash`. The read used
+`memory_recall` with no provider and `answer_with_evidence` on the same Gemini route. The reused scope already
+contained an older duplicate fact (`mem_c68a2ac41a2f460baa6f4d93b6139da7`), so scope cleanliness is not the
+proof. The round trip is established by the newly written record ID
+`mem_437c9ea74b62449faa223979ebbad88e` reappearing in the later run's recall results. Read final answer:
+
+```text
+Mom's birthday is 15 May 2026 [api://agent/runs].
+```
+
+**3 — Semantic document query (gateway embeddings).** Exact prompt:
+
+```text
+Index the file papers/attention.txt and tell me what the three key contributions of the Transformer architecture are according to this paper.
+```
+
+Graph nodes were `index_file`, `recall`, `distill`, and `answer`; edges were `index_file → recall`,
+`recall → distill`, `distill → answer`, `index_file → answer`, and `recall → answer`. Complete ordered trace:
+
+```text
+276 run_started
+277 graph_patched(add=[index_file], reason="first frontier selected for index_file")
+278 task_started(index_file, index_file)
+279 task_succeeded(index_file)
+280 graph_patched(add=[recall], connect=[index_file→recall], reason="file is indexed; retrieval can now inspect it")
+281 task_started(recall, memory_recall)
+282 task_succeeded(recall)
+283 graph_patched(add=[distill], connect=[recall→distill], reason="retrieved paper evidence is ready for extraction")
+284 task_started(distill, paper_distiller/distiller)
+285 task_succeeded(distill)
+286 graph_patched(add=[answer], connect=[distill→answer, index_file→answer, recall→answer])
+287 task_started(answer, answer_with_evidence)
+288 task_succeeded(answer)
+289 graph_patched(finish=true, reason="grounded answer produced")
+```
+
+Assignments: `index_file` = agent/skill `index_file` and `recall` = agent/skill `memory_recall`, both
+deterministic graph nodes with no node-level provider; `distill` = agent `paper_distiller` / skill
+`distiller`, and `answer` = agent/skill `answer_with_evidence`, both on `gemini_1` /
+`gemini-2.5-flash`. Separately, `index_file` used gateway-backed Gemini embedding and segmentation calls
+because `S13_EMBEDDER=gateway`, `S13_EMBED_PROVIDER=gemini`, and `S13_SEGMENTER=gateway`; no local Ollama
+backend was used. Evidence: the index manifest recorded `chunks=2`, `preprocessing=arxiv_abstract_page`,
+`source_words=898`, `indexed_words=213`, and `excluded_words=685`; recall returned the Abstract chunk from
+`file://…/sandbox/papers/attention.txt`. Complete final answer, with only the machine-specific source prefix
+normalized:
+
+> According to the paper "Attention Is All You Need" (`file://…/sandbox/papers/attention.txt`), the three
+> key contributions of the Transformer architecture are:
+>
+> 1. **Superior in quality**: The models are shown to be superior in quality on machine translation tasks.
+> 2. **More parallelizable**: The architecture is more parallelizable.
+> 3. **Requires significantly less time to train**: The models require significantly less time to train.
+
+**4 — A2A waiting/resume.** Exact prompt: `Slow remote report: explain in two lines why an agent card is
+not permission to access local memory.` The graph had one node, `remote_specialist`, and no edges. It parked
+the node on Agent Card *Remote architecture specialist* v1.0.0 (`GRPC grpc://127.0.0.1`) and resumed it only
+after the trusted transport event. Complete ordered trace:
+
+```text
+9  run_started
+10 graph_patched(add=[remote_specialist], wait=[remote_specialist], reason="delegate only the bounded architecture question")
+11 a2a_task_completed(remote_specialist, state=COMPLETED)
+12 graph_patched(resume=[remote_specialist], reason="official A2A subscription completed")
+13 run_resumed
+14 task_started(remote_specialist, remote-a2a-architecture-specialist/a2a_result)
+15 task_succeeded(remote_specialist)
+16 graph_patched(finish=true, reason="validated remote artifact joined the graph")
+```
+
+Assignment: `remote_specialist` = agent `remote-a2a-architecture-specialist`, skill `a2a_result`, over
+official gRPC from the `a2a` SDK; it had no local model provider because the validated remote artifact was
+the result. Evidence: `initial_graph.finished=false`, `waiting=[remote_specialist]`, then
+`resumed_graph.finished=true`, `executed=[remote_specialist]`. Final answer:
+
+```text
+An Agent Card advertises capabilities and transports; it grants no local-memory authority.
+The coordinator must send only explicitly authorized task context and validate the returned artifact.
+```
+
+**Honest limitation the trace exposed.** The runtime has **no answer-completeness gate**: `finish=true`
+means the graph terminated, not that the delivered answer answered the question. In the live-expansion run,
+the final `answer` string stopped after 77 characters and never stated which cities were closest, yet the run
+emitted `graph_patched(finish=true, reason="grounded answer produced")` with `status=completed`. The complete
+comparison existed in `distill` but was not carried into the final answer. Re-runs reproduced intermittent
+mid-answer truncation, so the executor validates graph structure and evidence grounding but not whether the
+synthesized answer is complete.
+
+**Fresh-checkout reproduction.** Start a configured sibling `glc_v3` on `:8111`. Then, in an S13Code
+terminal:
+
+```bash
+uv sync --locked --dev
+uv run pytest -q
+export GLC_BASE_URL=http://127.0.0.1:8111 S13_GATEWAY_PROVIDER=gemini
+export S13_EMBEDDER=gateway S13_EMBED_PROVIDER=gemini S13_SEGMENTER=gateway
+export S13_LIVE_SEMANTIC_CHUNKING=1 S13_SANDBOX_ROOT="$PWD/sandbox"
+uv run s13code serve                       # serves :8113
+```
+
+In a separate terminal, use the sibling S13Proof checkout against the running service:
+
+```bash
+cd ../S13Proof
+uv sync --locked
+uv run python run_benchmark.py --base-url http://127.0.0.1:8113 --output benchmark.md
+uv run python run_a2a_proof.py --output a2a-proof.json
+```
+
+`benchmark.json` and `benchmark.md` retain all 14 non-browser responses, including `populations`,
+`birthday_write`, `birthday_read`, and `attention_index`; `a2a-proof.json` retains the waiting/resume case.
+These generated evidence files may contain provider responses or local paths and must be reviewed and kept
+out of commits, as required above.
+
 ## License
 
 MIT. See `LICENSE`.
