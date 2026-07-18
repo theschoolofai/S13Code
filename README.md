@@ -184,14 +184,39 @@ agent/skill `distiller`; and `answer` used `answer_with_evidence`. All four comp
 `gemini_1` and model `gemini-2.5-flash`. `spec_3` was cancelled with no result, provider, or model. The answer
 reported seven bounded evidence items and honestly retained the two conflicting population estimates.
 
-**Adversarial failure and fix.** A same-event-loop-turn regression makes all three speculative workers finish
-together and gives `spec_3` the payload `POISONED late result`. The executor processes completed futures in
-stable node-id order: the second success commits a `task_cancelled(spec_3)` event inside the same transaction
-that adds `distill`, then the executor discards `spec_3`'s already-completed future because durable graph state
-is authoritative. `test_same_tick_poisoned_loser_result_never_enters_durable_graph` proves the poison is absent
-from node state, planner calls, and the entire SQLite event journal. The HTTP regression additionally proves it
-is absent from both the distiller and answer prompts; ancestor-scoped evidence excludes successful non-ancestors
-as well.
+**Adversarial failure and fix.** The Part 3 attack targets the new evidence-isolation claim. It constructs the
+exact quorum lineage with `spec_1` and `spec_2` connected as winners while a succeeded, unconnected `spec_3`
+contains `POISONED successful non-winner evidence`. With `_scoped_result_nodes` temporarily reduced to the
+legacy `return graph.nodes` aggregation, the exact adversarial test produced this red result (key output shown
+verbatim):
+
+```text
+$ uv run pytest -q tests/test_s13_nonbrowser_regressions.py::test_speculative_quorum_successful_non_winner_is_excluded_from_downstream_evidence
+F                                                                        [100%]
+E       AssertionError: assert {'distill', '..._2', 'spec_3'} == {'spec_1', 'spec_2'}
+E         Extra items in the left set:
+E         'spec_3'
+E         'distill'
+E         Use -v to get more diff
+FAILED tests/test_s13_nonbrowser_regressions.py::test_speculative_quorum_successful_non_winner_is_excluded_from_downstream_evidence
+1 failed in 0.22s
+```
+
+The failure proves that graph edges alone did not isolate evidence: the poisoned non-winner reached the
+distiller's input set. Restoring ancestor-scoped aggregation and running the identical attack produced:
+
+```text
+$ uv run pytest -q tests/test_s13_nonbrowser_regressions.py::test_speculative_quorum_successful_non_winner_is_excluded_from_downstream_evidence
+.                                                                        [100%]
+1 passed in 0.21s
+```
+
+The fixed test also verifies that `answer` receives only transitive ancestors: `spec_1`, `spec_2`, and
+`distill`. Separately, `test_same_tick_poisoned_loser_result_never_enters_durable_graph` makes all workers
+finish in one event-loop turn and proves the cancelled `spec_3` payload is absent from node state, planner calls,
+and the SQLite journal. That late-result rejection is an existing executor safety primitive used by this
+extension; the red/green Part 3 fix is the new ancestor-scoped evidence contract. The HTTP regression proves
+both protections hold together and that poison is absent from the distiller and answer prompts.
 
 **Fresh-checkout reproduction.** Start Ollama and a configured sibling `glc_v3`, then run S13Code and submit
 the request:

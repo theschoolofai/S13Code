@@ -125,41 +125,51 @@ def test_structured_population_uses_distiller_then_validator(app_client, monkeyp
     assert body["trace"]["agents"]["validate"]["agent"] == "structured_validator"
 
 
-def test_ancestor_evidence_scope_excludes_succeeded_non_ancestors():
-    nodes = {
-        node_id: {
+def test_speculative_quorum_successful_non_winner_is_excluded_from_downstream_evidence():
+    def node(node_id, *, skill="researcher", state="succeeded", text="safe evidence"):
+        return {
             "id": node_id,
-            "skill": "researcher",
+            "skill": skill,
             "input": {},
             "metadata": {},
-            "state": "succeeded",
-            "result": {"text": text},
+            "state": state,
+            "result": {"text": text} if state == "succeeded" else None,
         }
-        for node_id, text in {
-            "winner": "safe evidence",
-            "distill": "safe synthesis",
-            "answer": "",
-            "bystander": "POISONED unrelated evidence",
-        }.items()
+
+    speculative = {
+        "spec_1": node("spec_1"),
+        "spec_2": node("spec_2"),
+        "spec_3": node("spec_3", text="POISONED successful non-winner evidence"),
     }
-    graph = GraphSnapshot(
-        "lineage",
+    winner_edges = (("spec_1", "distill"), ("spec_2", "distill"))
+    distill_graph = GraphSnapshot(
+        "quorum-distill",
         False,
-        nodes,
-        (("winner", "distill"), ("distill", "answer")),
+        {**speculative, "distill": node("distill", skill="distiller", state="running")},
+        winner_edges,
+    )
+    answer_graph = GraphSnapshot(
+        "quorum-answer",
+        False,
+        {
+            **speculative,
+            "distill": node("distill", skill="distiller", text="safe synthesis"),
+            "answer": node("answer", skill="answer_with_evidence", state="running"),
+        },
+        (*winner_edges, ("distill", "answer")),
     )
 
     distill_nodes = runtime_module._scoped_result_nodes(
-        graph,
+        distill_graph,
         TaskSpec("distill", "distiller", metadata={"evidence_scope": "ancestors"}),
     )
     answer_nodes = runtime_module._scoped_result_nodes(
-        graph,
+        answer_graph,
         TaskSpec("answer", "answer_with_evidence", metadata={"evidence_scope": "ancestors"}),
     )
 
-    assert set(distill_nodes) == {"winner"}
-    assert set(answer_nodes) == {"winner", "distill"}
+    assert set(distill_nodes) == {"spec_1", "spec_2"}
+    assert set(answer_nodes) == {"spec_1", "spec_2", "distill"}
     assert "POISONED" not in repr(distill_nodes)
     assert "POISONED" not in repr(answer_nodes)
 
