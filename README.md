@@ -252,16 +252,19 @@ uv run ruff check .
 uv run pytest -q
 ```
 
-### Evidence: four live capabilities and one honest limitation
+### Evidence: four baseline capabilities (Part 1) and one honest limitation
 
-**Capability and verification.** A user can drive four distinct runtime behaviours and inspect each
-prompt, graph, complete ordered event trace, provider/agent assignment, evidence, and final answer: live
-graph expansion, a durable-memory round trip, a semantic document query, and an A2A waiting/resume handoff.
-Verified 18 July 2026 against a live `glc_v3` gateway with `S13_EMBEDDER=gateway` and synthetic identities
-(`tenant_id=s13-proof`, `user_id=rohan-proof`). `uv run pytest -q` produced `60 passed, 1 warning`. The
-non-browser harness received 14 completed HTTP runs out of 14; it does not score answer correctness or
-completeness. Every model-backed node in the four retained cases used provider `gemini_1` and model
-`gemini-2.5-flash`.
+**Capability and verification.** Part 1 reproduces the floor: four baseline runtime behaviours — live graph
+expansion, a durable-memory round trip, a semantic document query, and an A2A waiting/resume handoff — each
+with its prompt, complete ordered event trace, provider/agent assignments, evidence, and final answer.
+Reproduced 18 July 2026 on this branch (`feat/speculative-completion-quorum`) against a live `glc_v3` gateway
+on `:8111`, using the branch's local backend: `OllamaNomicEmbedder` (`nomic-embed-text`) for memory embeddings
+and heading-fallback segmentation (`S13_LIVE_SEMANTIC_CHUNKING=0`). Synthetic identities `tenant_id=s13-proof`,
+`user_id=rohan-proof`. `uv run pytest -q` produced `57 passed, 1 warning`. The non-browser benchmark completed
+12 of 14 HTTP runs; it does not score answer correctness or completeness. Cases 1, 2, and 4 reproduce fully on
+this backend; **case 3's semantic indexing is blocked in this environment by an Ollama runner bug** (documented
+in case 3), which is exactly why the sibling gateway-embedding backend exists. Every model-backed node used
+provider `gemini_1` and model `gemini-2.5-flash`.
 
 **1 — Live expansion.** Exact request:
 
@@ -271,38 +274,42 @@ completeness. Every model-backed node in the four retained cases used provider `
 ```
 
 Graph nodes were `search_1`, `search_2`, `search_3`, `distill`, and `answer`. Edges were each search to
-`distill`, each search to `answer`, and `distill → answer`. The graph expanded from the three parallel
-search outcomes after all three arrived; `search_3` still completed first, demonstrating out-of-launch-order
-execution. Complete ordered trace:
+`distill`, each search to `answer`, and `distill → answer`. The graph expanded to `distill` only after all
+three parallel searches landed; `search_1` completed first here, demonstrating out-of-launch-order execution.
+Complete ordered trace:
 
 ```text
-337 run_started
-338 graph_patched(add=[search_1, search_2, search_3], reason="first frontier selected for parallel_search")
-339 task_started(search_1, researcher)
-340 task_started(search_2, researcher)
-341 task_started(search_3, researcher)
-342 task_succeeded(search_3)
-343 graph_patched(add=[], connect=[], reason="")
-344 task_succeeded(search_1)
-345 graph_patched(add=[], connect=[], reason="")
-346 task_succeeded(search_2)
-347 graph_patched(add=[distill], connect=[search_1→distill, search_2→distill, search_3→distill])
-348 task_started(distill, distiller)
-349 task_succeeded(distill)
-350 graph_patched(add=[answer], connect=[distill→answer, search_1→answer, search_2→answer, search_3→answer])
-351 task_started(answer, answer_with_evidence)
-352 task_succeeded(answer)
-353 graph_patched(finish=true, reason="grounded answer produced")
+1  run_started
+2  graph_patched(add=[search_1, search_2, search_3], reason="first frontier selected for parallel_search")
+3  task_started(search_1, researcher)
+4  task_started(search_2, researcher)
+5  task_started(search_3, researcher)
+6  task_succeeded(search_1)
+7  graph_patched(add=[], connect=[])
+8  task_succeeded(search_3)
+9  graph_patched(add=[], connect=[])
+10 task_succeeded(search_2)
+11 graph_patched(add=[distill], connect=[search_1→distill, search_2→distill, search_3→distill], reason="research evidence landed; specialist synthesis can begin")
+12 task_started(distill, distiller)
+13 task_succeeded(distill)
+14 graph_patched(add=[answer], connect=[distill→answer, search_1→answer, search_2→answer, search_3→answer], reason="specialist synthesis completed")
+15 task_started(answer, answer_with_evidence)
+16 task_succeeded(answer)
+17 graph_patched(finish=true, reason="grounded answer produced")
 ```
 
 Assignments: `search_1/2/3` = agent/skill `researcher`, `distill` = agent/skill `distiller`, and `answer` =
 agent/skill `answer_with_evidence`; all five used `gemini_1` / `gemini-2.5-flash`. Evidence: `distill`
-produced `London 9,800,000; Paris 2,059,821; Berlin 3,775,697; Paris and Berlin are closest in size`, while
+produced `London 9,188,200; Paris 2,059,821; Berlin 3,775,697; Berlin and Paris are closest in size`, while
 `answer` reported `evidence_count=10`. Final answer exactly as delivered:
 
 ```text
-The populations of the cities are:
-*   **London:** 9,800,000 (as of September
+The populations of the cities, estimated for 2026, are:
+*   **London:** 9,188,200 [https://worldpopulationreview.com/cities/united-kingdom/london]
+*   **Paris:** 2,059,821 [https://worldpopulationreview.com/cities/france/paris]
+*   **Berlin:** 3,775,697 [https://worldpopulationreview.com/cities/germany/berlin]
+
+Berlin and Paris are closest in size [graph://run-0f056eecbf9c/distill].
 ```
 
 **2 — Durable-memory round trip.** The write and read were separate runs in the same persisted SQLite
@@ -316,100 +323,96 @@ Write graph nodes were `recall`, `remember`, `reminder`, and `answer`; edges wer
 `remember → reminder`, `remember → answer`, and `reminder → answer`. Complete ordered write trace:
 
 ```text
-234 run_started
-235 graph_patched(add=[recall, remember], reason="first frontier selected for birthday_reminder")
-236 task_started(recall, memory_recall)
-237 task_started(remember, remember_explicit_fact)
-238 task_succeeded(recall)
-239 graph_patched(add=[], connect=[], reason="")
-240 task_succeeded(remember, record_id=mem_437c9ea74b62449faa223979ebbad88e)
-241 graph_patched(add=[reminder], connect=[remember→reminder], reason="explicit fact is durable; create calendar artifacts")
-242 task_started(reminder, calendar_writer/create_reminder)
-243 task_succeeded(reminder)
-244 graph_patched(add=[answer], connect=[recall→answer, remember→answer, reminder→answer])
-245 task_started(answer, answer_with_evidence)
-246 task_succeeded(answer)
-247 graph_patched(finish=true, reason="grounded answer produced")
+18 run_started
+19 graph_patched(add=[recall, remember], reason="first frontier selected for birthday_reminder")
+20 task_started(recall, memory_recall)
+21 task_started(remember, remember_explicit_fact)
+22 task_succeeded(recall)          # hits=[] — the scope was empty before this write
+23 graph_patched(add=[], connect=[])
+24 task_succeeded(remember)        # record_id=mem_9736af468652404a80e4e18830f6efad
+25 graph_patched(add=[reminder], connect=[remember→reminder], reason="explicit fact is durable; create calendar artifacts")
+26 task_started(reminder, calendar_writer/create_reminder)
+27 task_succeeded(reminder)
+28 graph_patched(add=[answer], connect=[recall→answer, remember→answer, reminder→answer], reason="calendar reminder artifacts are ready")
+29 task_started(answer, answer_with_evidence)
+30 task_succeeded(answer)
+31 graph_patched(finish=true, reason="grounded answer produced")
 ```
 
-Safe rendering of the write final answer (the provider response stopped inside a machine-local artifact URI,
-which is redacted rather than committed):
+Safe rendering of the write final answer (the two calendar artifacts are machine-local `.ics` file URIs,
+redacted rather than committed):
 
 ```text
 You told me that your mom's birthday is 15 May 2026 [api://agent/runs].
 
-I have created calendar reminders for two weeks before (May 1, 2026) and on the day of her birthday
-(May 15, 2026) [run://run-0ad50a4fc102/answer, <machine-local file URI redacted; response truncated here>
+I have created calendar reminders for you:
+*   One for two weeks before her birthday (May 1, 2026)
+*   One for her birthday (May 15, 2026)
+[<machine-local .ics artifact URIs redacted>]
 ```
 
 Exact read prompt in the later run: `When is mom's birthday?` The read graph contained `recall → answer`.
 Complete ordered read trace:
 
 ```text
-248 run_started
-249 graph_patched(add=[recall], reason="first frontier selected for memory")
-250 task_started(recall, memory_recall)
-251 task_succeeded(recall, includes_record_id=mem_437c9ea74b62449faa223979ebbad88e)
-252 graph_patched(add=[answer], connect=[recall→answer], reason="authorized retrieval completed")
-253 task_started(answer, answer_with_evidence)
-254 task_succeeded(answer)
-255 graph_patched(finish=true, reason="grounded answer produced")
+32 run_started
+33 graph_patched(add=[recall], reason="first frontier selected for memory")
+34 task_started(recall, memory_recall)
+35 task_succeeded(recall)          # returns mem_9736af468652404a80e4e18830f6efad and its episode mem_99793be6c51745f89aefb1397e179354
+36 graph_patched(add=[answer], connect=[recall→answer], reason="authorized retrieval completed")
+37 task_started(answer, answer_with_evidence)
+38 task_succeeded(answer)
+39 graph_patched(finish=true, reason="grounded answer produced")
 ```
 
 Assignments in the write run: `recall` = agent/skill `memory_recall`, `remember` = agent/skill
 `remember_explicit_fact`, and `reminder` = agent `calendar_writer` / skill `create_reminder`, all with no
 model provider; `answer` = `answer_with_evidence` on `gemini_1` / `gemini-2.5-flash`. The read used
-`memory_recall` with no provider and `answer_with_evidence` on the same Gemini route. The reused scope already
-contained an older duplicate fact (`mem_c68a2ac41a2f460baa6f4d93b6139da7`), so scope cleanliness is not the
-proof. The round trip is established by the newly written record ID
-`mem_437c9ea74b62449faa223979ebbad88e` reappearing in the later run's recall results. Read final answer:
+`memory_recall` with no provider and `answer_with_evidence` on the same Gemini route. This run used a fresh
+scope: the write-run recall returned `hits=[]`, so the round trip is established unambiguously by the newly
+written fact record `mem_9736af468652404a80e4e18830f6efad` reappearing in the later run's recall results. Read
+final answer (artifact URIs redacted):
 
 ```text
 Mom's birthday is 15 May 2026 [api://agent/runs].
 ```
 
-**3 — Semantic document query (gateway embeddings).** Exact prompt:
+**3 — Semantic document query (blocked in this environment).** Exact prompt:
 
 ```text
 Index the file papers/attention.txt and tell me what the three key contributions of the Transformer architecture are according to this paper.
 ```
 
-Graph nodes were `index_file`, `recall`, `distill`, and `answer`; edges were `index_file → recall`,
-`recall → distill`, `distill → answer`, `index_file → answer`, and `recall → answer`. Complete ordered trace:
+On this branch's local backend the run terminates with `status=completed`, but the semantic index does **not**
+build: `index_file` fails while embedding the prepared abstract, so no `recall`/`distill` stage is reached.
+Complete ordered trace:
 
 ```text
-276 run_started
-277 graph_patched(add=[index_file], reason="first frontier selected for index_file")
-278 task_started(index_file, index_file)
-279 task_succeeded(index_file)
-280 graph_patched(add=[recall], connect=[index_file→recall], reason="file is indexed; retrieval can now inspect it")
-281 task_started(recall, memory_recall)
-282 task_succeeded(recall)
-283 graph_patched(add=[distill], connect=[recall→distill], reason="retrieved paper evidence is ready for extraction")
-284 task_started(distill, paper_distiller/distiller)
-285 task_succeeded(distill)
-286 graph_patched(add=[answer], connect=[distill→answer, index_file→answer, recall→answer])
-287 task_started(answer, answer_with_evidence)
-288 task_succeeded(answer)
-289 graph_patched(finish=true, reason="grounded answer produced")
+40 run_started
+41 graph_patched(add=[index_file], reason="first frontier selected for index_file")
+42 task_started(index_file, index_file)
+43 task_failed(index_file)   # error: "HTTPError: HTTP Error 500: Internal Server Error"
+44 graph_patched(add=[answer], reason="work ended with a visible failure; explain it")
+45 task_started(answer, answer_with_evidence)
+46 task_succeeded(answer)
+47 graph_patched(finish=true, reason="grounded answer produced")
 ```
 
-Assignments: `index_file` = agent/skill `index_file` and `recall` = agent/skill `memory_recall`, both
-deterministic graph nodes with no node-level provider; `distill` = agent `paper_distiller` / skill
-`distiller`, and `answer` = agent/skill `answer_with_evidence`, both on `gemini_1` /
-`gemini-2.5-flash`. Separately, `index_file` used gateway-backed Gemini embedding and segmentation calls
-because `S13_EMBEDDER=gateway`, `S13_EMBED_PROVIDER=gemini`, and `S13_SEGMENTER=gateway`; no local Ollama
-backend was used. Evidence: the index manifest recorded `chunks=2`, `preprocessing=arxiv_abstract_page`,
-`source_words=898`, `indexed_words=213`, and `excluded_words=685`; recall returned the Abstract chunk from
-`file://…/sandbox/papers/attention.txt`. Complete final answer, with only the machine-specific source prefix
-normalized:
+Assignments: `index_file` = agent/skill `index_file` (deterministic node, no provider, state `failed`);
+`answer` = agent/skill `answer_with_evidence` on `gemini_1` / `gemini-2.5-flash`. Root cause (reproducible,
+not intermittent): Ollama 0.13.0's `nomic-embed-text` runner returns `500 {"error":"do embedding request: …
+EOF"}` when embedding a chunk above ~130 words of varied text; embedding ≤120-word text and the short facts of
+case 2 succeed. Heading-fallback segmentation (`S13_LIVE_SEMANTIC_CHUNKING=0`) emits each arxiv abstract as a
+single ~180–290-word chunk, so every corpus file trips the crash. The floor's default `phi4` topic segmenter
+(`S13_LIVE_SEMANTIC_CHUNKING=1`, a ~9 GB pull) splits abstracts into smaller chunks, and the sibling
+`feature/gemini-gateway-backends` backend (Gemini embeddings via glc_v3) sidesteps the local runner entirely —
+either makes this case pass. `answer` honestly reported the failure rather than fabricating contributions:
 
-> According to the paper "Attention Is All You Need" (`file://…/sandbox/papers/attention.txt`), the three
-> key contributions of the Transformer architecture are:
->
-> 1. **Superior in quality**: The models are shown to be superior in quality on machine translation tasks.
-> 2. **More parallelizable**: The architecture is more parallelizable.
-> 3. **Requires significantly less time to train**: The models require significantly less time to train.
+```text
+I was unable to access or process the file `papers/attention.txt` due to an internal server error
+(HTTP Error 500). Therefore, I cannot tell you what the three key contributions of the Transformer
+architecture are according to this paper.
+```
 
 **4 — A2A waiting/resume.** Exact prompt: `Slow remote report: explain in two lines why an agent card is
 not permission to access local memory.` The graph had one node, `remote_specialist`, and no edges. It parked
@@ -417,19 +420,20 @@ the node on Agent Card *Remote architecture specialist* v1.0.0 (`GRPC grpc://127
 after the trusted transport event. Complete ordered trace:
 
 ```text
-9  run_started
-10 graph_patched(add=[remote_specialist], wait=[remote_specialist], reason="delegate only the bounded architecture question")
-11 a2a_task_completed(remote_specialist, state=COMPLETED)
-12 graph_patched(resume=[remote_specialist], reason="official A2A subscription completed")
-13 run_resumed
-14 task_started(remote_specialist, remote-a2a-architecture-specialist/a2a_result)
-15 task_succeeded(remote_specialist)
-16 graph_patched(finish=true, reason="validated remote artifact joined the graph")
+1 run_started
+2 graph_patched(add=[remote_specialist], wait=[remote_specialist], reason="delegate only the bounded architecture question")
+3 a2a_task_completed(remote_specialist, state=COMPLETED)
+4 graph_patched(resume=[remote_specialist], reason="official A2A subscription completed")
+5 run_resumed
+6 task_started(remote_specialist, remote-a2a-architecture-specialist/a2a_result)
+7 task_succeeded(remote_specialist)
+8 graph_patched(finish=true, reason="validated remote artifact joined the graph")
 ```
 
 Assignment: `remote_specialist` = agent `remote-a2a-architecture-specialist`, skill `a2a_result`, over
 official gRPC from the `a2a` SDK; it had no local model provider because the validated remote artifact was
-the result. Evidence: `initial_graph.finished=false`, `waiting=[remote_specialist]`, then
+the result. Evidence: `initial_graph.finished=false`, `waiting=[remote_specialist]`; the remote task returned
+state `TASK_STATE_COMPLETED` with artifact `result-273db90e-980d-42f2-a533-77ba91a5b811`; then
 `resumed_graph.finished=true`, `executed=[remote_specialist]`. Final answer:
 
 ```text
@@ -437,27 +441,32 @@ An Agent Card advertises capabilities and transports; it grants no local-memory 
 The coordinator must send only explicitly authorized task context and validate the returned artifact.
 ```
 
-**Honest limitation the trace exposed.** The runtime has **no answer-completeness gate**: `finish=true`
-means the graph terminated, not that the delivered answer answered the question. In the live-expansion run,
-the final `answer` string stopped after 77 characters and never stated which cities were closest, yet the run
-emitted `graph_patched(finish=true, reason="grounded answer produced")` with `status=completed`. The complete
-comparison existed in `distill` but was not carried into the final answer. Re-runs reproduced intermittent
-mid-answer truncation, so the executor validates graph structure and evidence grounding but not whether the
-synthesized answer is complete.
+**Honest limitation the trace exposed.** `status=completed` / `finish=true` means the graph terminated,
+**not** that the objective was met. Case 3 above reports `status=completed` even though `index_file` failed
+and the question was never answered; the non-browser benchmark likewise counted 12 of 14 runs as "completed",
+including runs whose `index_file` or `fetch_1` nodes failed and whose answer is only a graceful apology.
+Separately, the expansion answer is non-deterministic: one earlier run truncated mid-sentence after
+`**London:** 9,138,835 (estimated for 2025` and never named the closest pair, while the trace still emitted
+`finish=true`. So the executor validates graph structure and evidence grounding, but has no answer-completeness
+or task-success gate — a terminated graph is not a solved task.
 
-**Fresh-checkout reproduction.** Start a configured sibling `glc_v3` on `:8111`. Then, in an S13Code
-terminal:
+**Fresh-checkout reproduction.** Start Ollama and a configured sibling `glc_v3` on `:8111`, then serve
+S13Code:
 
 ```bash
+# Terminal 1
+ollama serve
+ollama pull nomic-embed-text
+
+# Terminal 2 (S13Code)
 uv sync --locked --dev
-uv run pytest -q
+uv run pytest -q                              # 57 passed, 1 warning
 export GLC_BASE_URL=http://127.0.0.1:8111 S13_GATEWAY_PROVIDER=gemini
-export S13_EMBEDDER=gateway S13_EMBED_PROVIDER=gemini S13_SEGMENTER=gateway
-export S13_LIVE_SEMANTIC_CHUNKING=1 S13_SANDBOX_ROOT="$PWD/sandbox"
-uv run s13code serve                       # serves :8113
+export S13_LIVE_SEMANTIC_CHUNKING=0 S13_SANDBOX_ROOT="$PWD/sandbox"
+uv run s13code serve                          # serves :8113
 ```
 
-In a separate terminal, use the sibling S13Proof checkout against the running service:
+In a separate terminal, drive the sibling S13Proof harness against the running service:
 
 ```bash
 cd ../S13Proof
@@ -466,10 +475,11 @@ uv run python run_benchmark.py --base-url http://127.0.0.1:8113 --output benchma
 uv run python run_a2a_proof.py --output a2a-proof.json
 ```
 
-`benchmark.json` and `benchmark.md` retain all 14 non-browser responses, including `populations`,
-`birthday_write`, `birthday_read`, and `attention_index`; `a2a-proof.json` retains the waiting/resume case.
-These generated evidence files may contain provider responses or local paths and must be reviewed and kept
-out of commits, as required above.
+Cases 1, 2, and 4 complete on this local backend. Case 3's corpus-indexing cases fail on the Ollama runner bug
+described above; to make them pass, use a newer Ollama, or `ollama pull phi4` with
+`S13_LIVE_SEMANTIC_CHUNKING=1`, or the sibling gateway-embedding backend. `benchmark.json`/`benchmark.md` and
+`a2a-proof.json` retain the raw responses, may contain provider text or machine-local paths, and must be
+reviewed and kept out of commits, as required above.
 
 ## License
 
