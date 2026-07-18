@@ -10,12 +10,14 @@ SPECULATION_GROUP = "speculation_group"
 QUORUM_K = "quorum_k"
 
 _CANCELLABLE_STATES = {NodeState.PENDING, NodeState.WAITING, NodeState.RUNNING}
-_TERMINAL_STATES = {NodeState.SUCCEEDED, NodeState.FAILED, NodeState.CANCELLED}
 
 
 @dataclass(frozen=True)
 class QuorumDecision:
-    """The next deterministic action for one speculative completion group."""
+    """The next deterministic action for one speculative completion group.
+
+    ``losers`` contains the cancellable members once the quorum is satisfied or exhausted.
+    """
 
     satisfied: bool
     winners: tuple[str, ...]
@@ -49,16 +51,11 @@ def evaluate_quorum(graph: GraphSnapshot, group: str) -> QuorumDecision:
         raise ValueError("quorum_k must be between one and the speculation group size")
 
     successes = tuple(node_id for node_id, node in members if node["state"] == NodeState.SUCCEEDED)
-    satisfied = len(successes) >= quorum_k
-    winners = successes[:quorum_k] if satisfied else ()
-    losers = (
-        tuple(
-            node_id
-            for node_id, node in members
-            if node_id not in winners and node["state"] in _CANCELLABLE_STATES
-        )
-        if satisfied
-        else ()
+    cancellable = tuple(
+        node_id for node_id, node in members if node["state"] in _CANCELLABLE_STATES
     )
-    exhausted = not satisfied and all(node["state"] in _TERMINAL_STATES for _, node in members)
+    satisfied = len(successes) >= quorum_k
+    exhausted = not satisfied and len(successes) + len(cancellable) < quorum_k
+    winners = successes[:quorum_k] if satisfied else ()
+    losers = cancellable if satisfied or exhausted else ()
     return QuorumDecision(satisfied=satisfied, winners=winners, losers=losers, exhausted=exhausted)

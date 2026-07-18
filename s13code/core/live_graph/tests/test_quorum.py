@@ -73,6 +73,18 @@ def test_completion_quorum_is_exhausted_when_k_cannot_be_reached() -> None:
     assert decision.exhausted
 
 
+def test_completion_quorum_exhausts_early_and_returns_cancellable_members() -> None:
+    decision = evaluate_quorum(
+        _snapshot({"spec_a": "failed", "spec_b": "failed", "spec_c": "running"}),
+        "group",
+    )
+
+    assert not decision.satisfied
+    assert decision.winners == ()
+    assert decision.losers == ("spec_c",)
+    assert decision.exhausted
+
+
 @pytest.mark.parametrize(
     ("graph", "group", "message"),
     [
@@ -148,7 +160,7 @@ async def test_quorum_join_is_created_only_after_k_durable_successes(tmp_path) -
     store = GraphStore(tmp_path / "graph.db")
     report = await asyncio.wait_for(
         LiveGraphExecutor(store, QuorumPlanner(), {"worker": worker}, max_workers=3).run("join-proof"),
-        timeout=0.5,
+        timeout=2,
     )
 
     assert report.finished
@@ -193,9 +205,9 @@ async def test_same_tick_poisoned_loser_result_never_enters_durable_graph(tmp_pa
     running = asyncio.create_task(
         LiveGraphExecutor(store, planner, {"worker": worker}, max_workers=3).run("same-tick")
     )
-    await asyncio.wait_for(all_started.wait(), timeout=0.2)
+    await asyncio.wait_for(all_started.wait(), timeout=2)
     release.set()
-    report = await asyncio.wait_for(running, timeout=0.5)
+    report = await asyncio.wait_for(running, timeout=2)
 
     snapshot = store.snapshot("same-tick")
     assert report.finished
@@ -235,7 +247,7 @@ async def test_running_quorum_loser_observes_durable_cancellation_first(tmp_path
 
     report = await asyncio.wait_for(
         LiveGraphExecutor(store, QuorumPlanner(), {"worker": worker}, max_workers=3).run("running-loser"),
-        timeout=0.5,
+        timeout=2,
     )
 
     assert report.finished

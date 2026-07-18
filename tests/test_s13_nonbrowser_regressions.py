@@ -1,10 +1,12 @@
 from __future__ import annotations
 
+import asyncio
 from pathlib import Path
 
 import s13code.routes as agent_route
 import s13code.runtime as runtime_module
 from s13code.core.live_graph import GraphSnapshot, TaskSpec
+from s13code.core.memory import MemoryScope
 from s13code.core.memory.embeddings import DeterministicEmbedder
 
 
@@ -242,24 +244,76 @@ def test_speculative_quorum_cancels_poisoned_loser_and_scopes_evidence(app_clien
     assert all("POISONED" not in prompt for prompt in downstream_prompts)
 
 
-def test_speculative_quorum_exhaustion_returns_explicit_answer(app_client, monkeypatch):
-    app_client.app.state.s13_runtime.memory.embedder = DeterministicEmbedder(128)
-    _fake_answer(monkeypatch)
+async def test_speculative_quorum_exhaustion_returns_explicit_answer(tmp_path, monkeypatch):
+    runtime = runtime_module.S13Runtime(tmp_path / "runtime")
+    runtime.memory.embedder = DeterministicEmbedder(128)
+    all_started = asyncio.Event()
+    remaining_cancelled = asyncio.Event()
+    search_calls = 0
+    cancellation_was_durable = False
+    run_id = "runtime-early-exhaustion"
 
     async def failed_search(query, max_results=3):
-        raise RuntimeError(f"search unavailable for {query}")
+        nonlocal search_calls, cancellation_was_durable
+        search_calls += 1
+        call = search_calls
+        if call == 3:
+            all_started.set()
+        await all_started.wait()
+        if call < 3:
+            raise RuntimeError(f"search unavailable for {query}")
+        try:
+            await asyncio.Event().wait()
+        except asyncio.CancelledError:
+            cancellation_was_durable = runtime.graph.node_state(run_id, "spec_3") == "cancelled"
+            remaining_cancelled.set()
+            raise
+
+    async def unused_llm(prompt, system):
+        raise AssertionError(f"failure answer must not call the model: {prompt!r} {system!r}")
 
     monkeypatch.setattr(runtime_module, "web_search", failed_search)
-    body = app_client.post("/v1/agent/runs", json={
-        "tenant_id": "synthetic-tenant",
-        "project_id": "speculative-quorum-failure",
-        "user_id": "synthetic-user",
-        "prompt": "Triple-check the population of Pune.",
-    }).json()
+    try:
+        body = await asyncio.wait_for(
+            runtime.run(
+                prompt="Triple-check the population of Pune.",
+                scope=MemoryScope("synthetic-tenant", "speculative-quorum-failure", "synthetic-user"),
+                llm=unused_llm,
+                source_uri="api://agent/runs",
+                source_author="synthetic-user",
+                run_id=run_id,
+            ),
+            timeout=2,
+        )
+    finally:
+        runtime.close()
+
+    nodes = body["graph"]["nodes"]
+    events = body["events"]
+    exhaustion_patch = next(
+        event
+        for event in events
+        if event["kind"] == "graph_patched"
+        and event["payload"]["reason"] == "speculative work exhausted before the completion quorum"
+    )
+    cancellation = next(
+        event
+        for event in events
+        if event["kind"] == "task_cancelled" and event["node_id"] == "spec_3"
+    )
+    answer_start = next(
+        event for event in events if event["kind"] == "task_started" and event["node_id"] == "answer"
+    )
 
     assert body["status"] == "completed"
-    assert "distill" not in body["graph"]["nodes"]
-    assert all(body["graph"]["nodes"][f"spec_{index}"]["state"] == "failed" for index in range(1, 4))
+    assert "distill" not in nodes
+    assert nodes["spec_1"]["state"] == nodes["spec_2"]["state"] == "failed"
+    assert nodes["spec_3"]["state"] == "cancelled"
+    assert nodes["spec_3"]["result"] is None
+    assert remaining_cancelled.is_set()
+    assert cancellation_was_durable
+    assert exhaustion_patch["payload"]["cancel"] == ["spec_3"]
+    assert cancellation["sequence"] < answer_start["sequence"]
     assert body["answer"] == (
         "I could not complete the triple-check because fewer than two of the three speculative researchers "
         "succeeded."

@@ -186,6 +186,7 @@ class S13Runtime:
                 parents: tuple[str, ...] | None = None,
                 lineage_scoped: bool = False,
                 failure_message: str | None = None,
+                cancel: tuple[str, ...] = (),
             ) -> GraphPatch:
                 if "answer" in graph.nodes:
                     return GraphPatch()
@@ -197,7 +198,8 @@ class S13Runtime:
                     task_input["failure_message"] = failure_message
                 metadata = {"evidence_scope": _ANCESTOR_EVIDENCE} if lineage_scoped else {}
                 return GraphPatch(add=(TaskSpec("answer", "answer_with_evidence", task_input, metadata),),
-                                  connect=tuple((parent, "answer") for parent in parents), reason=reason)
+                                  connect=tuple((parent, "answer") for parent in parents), cancel=cancel,
+                                  reason=reason)
 
             async def plan(self, graph, event):
                 if event.kind == "run_started":
@@ -226,6 +228,7 @@ class S13Runtime:
                             reason="speculative work exhausted before the completion quorum",
                             parents=(),
                             lineage_scoped=True,
+                            cancel=decision.losers,
                             failure_message=(
                                 "I could not complete the triple-check because fewer than two of the three "
                                 "speculative researchers succeeded."
