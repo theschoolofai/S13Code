@@ -124,6 +124,70 @@ Add one subsection to this README in the same pull request. It must contain:
 
 Do not commit `.env`, credentials, personal memory, generated databases, unrestricted local paths, benchmark output containing private data, or provider responses containing secrets. Use synthetic identities in every proof.
 
+### Relevance-filtered recall with score provenance (`S13_RECALL_MIN_SCORE`)
+
+**1. User-visible capability.** Recall previously returned the top-k *least-bad* memories no matter how weak they were: an out-of-corpus question still shipped eight irrelevant chunks to the model as "evidence", and the persisted run recorded `evidence_count: 8` — a fabricated grounding trail that depended entirely on the answer model's own restraint. This extension makes every recall hit carry its retrieval score (`score` on each hit, `recall_score` in record metadata), and adds an opt-in relevance floor. With `S13_RECALL_MIN_SCORE` set, hits below the floor are dropped and *counted*, so a run's evidence trail shows the gate working (`min_score`, `dropped_below_min_score` on the recall node). The feature is off by default; existing behaviour and stats are byte-identical without the variable.
+
+**2. Exact request.** With the five fixture papers indexed under project `papers` (see step 7) and `S13_RECALL_MIN_SCORE=0.82` exported before `uv run s13code serve`:
+
+```bash
+curl -s http://127.0.0.1:8113/v1/agent/runs \
+  -H 'Content-Type: application/json' \
+  -d '{
+    "tenant_id": "course",
+    "project_id": "papers",
+    "user_id": "student-01",
+    "prompt": "According to the indexed papers, what does the QLoRA paper conclude about 4-bit quantization?"
+  }'
+```
+
+QLoRA is deliberately *not* in the corpus.
+
+**3. Graph and ordered events** (run `run-9d5a00c92353`): nodes `recall → answer`, edge `("recall","answer")`.
+
+```text
+1. run_started
+2. graph_patched   reason="first frontier selected for memory"   add=[recall]
+3. task_started    recall
+4. task_succeeded  recall   hits=0  min_score=0.82  dropped_below_min_score=19
+5. graph_patched   reason="authorized retrieval completed"        add=[answer] connect=[recall→answer]
+6. task_started    answer
+7. task_succeeded  answer   evidence_count=0
+8. graph_patched   reason="grounded answer produced"              finish=true
+```
+
+**4. Actual final result.**
+
+```text
+Memory verifiably contains nothing relevant to this request.
+```
+
+**5. Evidence and assignments.** `recall` ran with no provider (`memory_recall`, provider `null`); `answer` ran as `answer_with_evidence` on `gemini_1` / `gemini-2.5-flash` via `glc_v3`. The recall node result records the gate: 19 candidates considered, all below 0.82, zero forwarded, `evidence_count: 0`. The control question "What problem does LoRA solve, and how?" (run `run-1664fc46dc99`) still succeeds through the gate: 2 chunks kept (scores 0.9136 and 0.8337, both from `sandbox/papers/lora.txt` and the RLHF-adjacent `dpo.txt`), 17 dropped, same provider assignment — so the floor removes noise without starving legitimate questions.
+
+**6. Adversarial failure and fix.** Adding the floor alone made the failure *worse*: with every candidate gated out, the answer worker received an empty evidence block and answered the QLoRA question from parametric knowledge — a fluent, fabricated "according to the indexed papers" summary of a paper the corpus does not contain (`evidence_count: 0`, truthful trail, lying prose). The fix treats a gated-empty recall as a verified negative rather than a gap: when `min_score` was active and zero hits survived, the evidence block sent to the model states that all candidates fell below the relevance floor and forbids answering the requested topic from general knowledge. `tests/test_relevance_filtered_recall.py` pins both layers: the store-level gate and drop accounting, honest emptiness above every score, and the verified-negative note reaching the model prompt.
+
+**7. Reproduce from a fresh checkout.**
+
+```bash
+uv sync
+uv run ruff check . && uv run pytest -q     # 47 passed
+
+export GLC_BASE_URL=http://127.0.0.1:8111
+export S13_GATEWAY_PROVIDER=gemini
+export S13_SANDBOX_ROOT="$PWD/sandbox"
+export S13_CHUNK_MODEL=phi4:latest
+export S13_LIVE_SEMANTIC_CHUNKING=1
+export S13_RECALL_MIN_SCORE=0.82
+uv run s13code serve
+
+# index the fixture corpus, then run the two prompts above
+curl -s http://127.0.0.1:8113/v1/agent/runs -H 'Content-Type: application/json' \
+  -d '{"tenant_id":"course","project_id":"papers","user_id":"student-01",
+       "prompt":"Index every .txt file under papers/. Confirm how many chunks were indexed in total."}'
+```
+
+The threshold 0.82 was read off the observed score separation on this corpus (genuine sources 0.83–0.97, noise floor 0.72–0.79 with `nomic-embed-text`); unset the variable to restore stock behaviour.
+
 ## License
 
 MIT. See `LICENSE`.
