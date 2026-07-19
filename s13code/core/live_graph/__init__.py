@@ -6,11 +6,14 @@ from .core import (
     GraphSnapshot,
     LiveGraphExecutor,
     NodeState,
+    PermanentSkillError,
     TaskSpec,
+    TransientSkillError,
 )
-from .store import GraphStore
+from .store import GraphMutationError, GraphStore
 
 __all__ = [
-    "Event", "GraphPatch", "GraphSnapshot", "GraphStore",
-    "LiveGraphExecutor", "NodeState", "TaskSpec",
+    "Event", "GraphMutationError", "GraphPatch", "GraphSnapshot", "GraphStore",
+    "LiveGraphExecutor", "NodeState", "PermanentSkillError", "TaskSpec",
+    "TransientSkillError",
 ]

@@ -117,9 +117,21 @@ class GraphStore:
 
     def record_outcome(self, run_id: str, node_id: str, success: bool, payload: dict[str, Any]) -> Event:
         state = NodeState.SUCCEEDED if success else NodeState.FAILED
+        if not success and "failure_class" not in payload:
+            payload = {**payload, "failure_class": "permanent"}
         with self.db:
-            row = self.db.execute("UPDATE nodes SET state=?, result_json=? WHERE run_id=? AND id=? AND state=?",
-                                  (state, json.dumps(payload), run_id, node_id, NodeState.RUNNING))
+            node = self.db.execute(
+                "SELECT metadata_json FROM nodes WHERE run_id=? AND id=? AND state=?",
+                (run_id, node_id, NodeState.RUNNING),
+            ).fetchone()
+            if not node:
+                raise GraphMutationError(f"cannot record outcome for {node_id}: it is not running")
+            metadata = json.loads(node["metadata_json"])
+            metadata["attempts"] = int(metadata.get("attempts", 0)) + 1
+            row = self.db.execute(
+                "UPDATE nodes SET state=?, result_json=?, metadata_json=? WHERE run_id=? AND id=? AND state=?",
+                (state, json.dumps(payload), json.dumps(metadata), run_id, node_id, NodeState.RUNNING),
+            )
             if row.rowcount != 1:
                 raise GraphMutationError(f"cannot record outcome for {node_id}: it is not running")
             return self._event(run_id, "task_succeeded" if success else "task_failed", node_id, payload)
@@ -151,11 +163,15 @@ class GraphStore:
                     raise GraphMutationError(f"edge {parent}->{child} references unknown task")
                 if parent == child:
                     raise GraphMutationError("a task cannot depend on itself")
-            for nid in (*patch.cancel, *patch.wait, *patch.resume):
+            for nid in (*patch.cancel, *patch.wait, *patch.resume, *patch.retry):
                 if nid not in all_ids:
                     raise GraphMutationError(f"patch references unknown task {nid}")
             for nid in patch.cancel:
                 state = existing.nodes[nid]["state"]
+                # Already-terminal nodes are a no-op: a speculative sibling may
+                # finish in the same turn the planner decides to cancel it.
+                if state in (NodeState.SUCCEEDED, NodeState.FAILED, NodeState.CANCELLED):
+                    continue
                 if state not in (NodeState.PENDING, NodeState.WAITING, NodeState.RUNNING):
                     raise GraphMutationError(f"can only cancel pending/waiting/running task {nid}, got {state}")
             for nid in patch.wait:
@@ -164,23 +180,62 @@ class GraphStore:
             for nid in patch.resume:
                 if nid in ids and existing.nodes[nid]["state"] != NodeState.WAITING:
                     raise GraphMutationError(f"can only resume waiting task {nid}")
+            for nid in patch.retry:
+                if nid not in ids:
+                    raise GraphMutationError(f"can only retry an existing failed task {nid}")
+                node = existing.nodes[nid]
+                if node["state"] != NodeState.FAILED:
+                    raise GraphMutationError(f"can only retry failed task {nid}, got {node['state']}")
+                result = node["result"] or {}
+                if result.get("failure_class") != "transient":
+                    raise GraphMutationError(
+                        f"can only retry transient failures for {nid}, got {result.get('failure_class')!r}"
+                    )
+                metadata = node["metadata"] or {}
+                attempts = int(metadata.get("attempts", 0))
+                max_attempts = int(metadata.get("max_attempts", 1))
+                if attempts >= max_attempts:
+                    raise GraphMutationError(
+                        f"retry exhausted for {nid}: attempts={attempts} max_attempts={max_attempts}"
+                    )
 
             for task in patch.add:
+                metadata = {**task.metadata}
+                metadata.setdefault("attempts", 0)
+                metadata.setdefault("max_attempts", 1)
                 self.db.execute("INSERT INTO nodes VALUES (?, ?, ?, ?, ?, ?, NULL)",
-                                (run_id, task.id, task.skill, json.dumps(task.input), json.dumps(task.metadata), NodeState.PENDING))
+                                (run_id, task.id, task.skill, json.dumps(task.input),
+                                 json.dumps(metadata), NodeState.PENDING))
             for parent, child in patch.connect:
                 self.db.execute("INSERT OR IGNORE INTO edges VALUES (?, ?, ?)", (run_id, parent, child))
             # Detect cycles after adding all edges, while the transaction can still roll back.
             if self._has_cycle(run_id):
                 raise GraphMutationError("patch would create a dependency cycle")
             for nid in patch.cancel:
+                prior_state = existing.nodes[nid]["state"]
+                if prior_state in (NodeState.SUCCEEDED, NodeState.FAILED, NodeState.CANCELLED):
+                    continue
                 self.db.execute("UPDATE nodes SET state=? WHERE run_id=? AND id=?", (NodeState.CANCELLED, run_id, nid))
                 self._event(run_id, "task_cancelled", nid,
-                            {"reason": patch.reason, "was_running": existing.nodes[nid]["state"] == NodeState.RUNNING})
+                            {"reason": patch.reason, "was_running": prior_state == NodeState.RUNNING})
             for nid in patch.wait:
                 self.db.execute("UPDATE nodes SET state=? WHERE run_id=? AND id=?", (NodeState.WAITING, run_id, nid))
             for nid in patch.resume:
                 self.db.execute("UPDATE nodes SET state=? WHERE run_id=? AND id=?", (NodeState.PENDING, run_id, nid))
+            for nid in patch.retry:
+                prior = existing.nodes[nid]
+                attempts = int((prior["metadata"] or {}).get("attempts", 0))
+                max_attempts = int((prior["metadata"] or {}).get("max_attempts", 1))
+                self.db.execute(
+                    "UPDATE nodes SET state=?, result_json=NULL WHERE run_id=? AND id=?",
+                    (NodeState.PENDING, run_id, nid),
+                )
+                self._event(run_id, "task_retried", nid, {
+                    "reason": patch.reason,
+                    "attempts": attempts,
+                    "max_attempts": max_attempts,
+                    "prior_failure_class": (prior["result"] or {}).get("failure_class"),
+                })
             if patch.finish:
                 # A planner may conclude that an answer is final while a
                 # speculative sibling is still running. Finish is therefore
@@ -198,11 +253,13 @@ class GraphStore:
                 self.db.execute("UPDATE runs SET finished=1 WHERE id=?", (run_id,))
             self._event(run_id, "graph_patched", None, {"trigger_event": trigger_event, "reason": patch.reason,
                         "add": add_ids, "connect": list(patch.connect), "cancel": list(patch.cancel),
-                        "wait": list(patch.wait), "resume": list(patch.resume), "finish": patch.finish})
+                        "wait": list(patch.wait), "resume": list(patch.resume), "retry": list(patch.retry),
+                        "finish": patch.finish})
             self.db.execute("INSERT INTO patches(run_id, trigger_event, patch_json) VALUES (?, ?, ?)",
                             (run_id, trigger_event, json.dumps({"reason": patch.reason, "add": add_ids,
                                 "connect": list(patch.connect), "cancel": list(patch.cancel),
-                                "wait": list(patch.wait), "resume": list(patch.resume), "finish": patch.finish})))
+                                "wait": list(patch.wait), "resume": list(patch.resume),
+                                "retry": list(patch.retry), "finish": patch.finish})))
             return True
 
     def is_finished(self, run_id: str) -> bool:
