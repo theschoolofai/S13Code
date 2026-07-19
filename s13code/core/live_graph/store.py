@@ -8,6 +8,36 @@ from pathlib import Path
 from typing import Any
 
 from .core import Event, GraphPatch, GraphSnapshot, NodeState, TaskSpec
+from .retry import RetryPolicy
+
+# Reserved metadata key used to durably carry a TaskSpec.retry_policy through
+# the patch → INSERT → ready() round trip.  The custom ``classify`` callable
+# is intentionally not serialised: a policy with a per-run classifier is
+# process-local and reverts to the default classifier after resume.
+_RETRY_POLICY_METADATA_KEY = "_retry_policy"
+
+
+def _serialise_task_metadata(task: TaskSpec) -> dict[str, Any]:
+    metadata = dict(task.metadata)
+    if task.retry_policy is not None:
+        metadata[_RETRY_POLICY_METADATA_KEY] = {
+            "max_attempts": task.retry_policy.max_attempts,
+            "backoff_ms": list(task.retry_policy.backoff_ms),
+        }
+    return metadata
+
+
+def _hydrate_task_from_row(row: sqlite3.Row) -> TaskSpec:
+    metadata = json.loads(row["metadata_json"])
+    policy_payload = metadata.pop(_RETRY_POLICY_METADATA_KEY, None)
+    policy: RetryPolicy | None = None
+    if policy_payload is not None:
+        policy = RetryPolicy(
+            max_attempts=int(policy_payload["max_attempts"]),
+            backoff_ms=tuple(int(value) for value in policy_payload["backoff_ms"]),
+        )
+    return TaskSpec(row["id"], row["skill"], json.loads(row["input_json"]),
+                    metadata, retry_policy=policy)
 
 
 class GraphMutationError(ValueError):
@@ -105,7 +135,7 @@ class GraphStore:
                           WHERE e.run_id=n.run_id AND e.child_id=n.id AND p.state != ?)
           ORDER BY n.id LIMIT ?
         """, (run_id, NodeState.PENDING, NodeState.SUCCEEDED, limit)).fetchall()
-        return [TaskSpec(r["id"], r["skill"], json.loads(r["input_json"]), json.loads(r["metadata_json"])) for r in rows]
+        return [_hydrate_task_from_row(r) for r in rows]
 
     def mark_running(self, run_id: str, tasks: list[TaskSpec]) -> None:
         with self.db:
@@ -123,6 +153,28 @@ class GraphStore:
             if row.rowcount != 1:
                 raise GraphMutationError(f"cannot record outcome for {node_id}: it is not running")
             return self._event(run_id, "task_succeeded" if success else "task_failed", node_id, payload)
+
+    def record_retry_scheduled(self, run_id: str, node_id: str, *, attempt: int,
+                               backoff_ms: int, error: str) -> Event:
+        """Journal a transient failure that the executor will retry.
+
+        The node stays in ``RUNNING`` state across attempts; this event is
+        informational (the planner may observe it) but does not mutate
+        graph structure.  Rejects a retry against a node that is not
+        currently running so a bug in the executor surfaces immediately
+        rather than silently corrupting the journal.
+        """
+        with self.db:
+            row = self.db.execute("SELECT state FROM nodes WHERE run_id=? AND id=?",
+                                  (run_id, node_id)).fetchone()
+            if row is None:
+                raise KeyError(f"unknown task {node_id!r} in run {run_id!r}")
+            if row["state"] != NodeState.RUNNING:
+                raise GraphMutationError(
+                    f"cannot schedule retry for {node_id}: it is not running ({row['state']})"
+                )
+            return self._event(run_id, "task_retry_scheduled", node_id,
+                               {"attempt": attempt, "backoff_ms": backoff_ms, "error": error})
 
     def pending_planner_events(self, run_id: str) -> list[Event]:
         """Events whose graph mutation was not committed yet."""
@@ -167,7 +219,8 @@ class GraphStore:
 
             for task in patch.add:
                 self.db.execute("INSERT INTO nodes VALUES (?, ?, ?, ?, ?, ?, NULL)",
-                                (run_id, task.id, task.skill, json.dumps(task.input), json.dumps(task.metadata), NodeState.PENDING))
+                                (run_id, task.id, task.skill, json.dumps(task.input),
+                                 json.dumps(_serialise_task_metadata(task)), NodeState.PENDING))
             for parent, child in patch.connect:
                 self.db.execute("INSERT OR IGNORE INTO edges VALUES (?, ?, ?)", (run_id, parent, child))
             # Detect cycles after adding all edges, while the transaction can still roll back.
