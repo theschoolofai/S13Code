@@ -108,6 +108,64 @@ uv sync
 uv run pytest -q
 ```
 
+## Part 1 floor — four retained cases
+
+Synthetic identity throughout: `student-01` / scope principals such as `procurement-agent`. Reproduce without live provider keys via S13Proof core scenarios plus the official A2A wait/resume script. The live HTTP non-browser benchmark was also run (`S13Proof/run_benchmark.py`); its traces inform the limitation below.
+
+### 1. Live expansion (`live_procurement_prompt` / benchmark `structured_growth`)
+
+**Prompt:** `Find a laptop under ₹75,000 and recommend one. Check legal terms only if the best option needs it.`
+
+**Graph:** first frontier `["budget", "market"]` only; after market succeeds, conditional add `["legal"]` with edge `market → legal`. Executed: `budget`, `market`, `legal`.
+
+**Ordered events:** `run_started` → patch add budget+market → tasks succeed → patch add legal (only then) → legal succeeds → `finish=true`.
+
+**Agents/skills:** `read_budget`, `scan_market`, `review_terms` (deterministic workers).
+
+**Evidence / final answer:** market result `Framework 13` @ ₹72,000 with `requires_legal_review=true`; legal verdict `approved`. Answer: recommend Framework 13 at ₹72,000; legal review approved its standard return policy.
+
+### 2. Durable memory round trip (`memory_correction_prompt` / benchmark `birthday_write`+`birthday_read`)
+
+**Prompts:** write `My laptop budget for this project is ₹50,000.` → correct to ₹75,000 → ask `What is my budget for the travel project?`
+
+**Graph / flow:** write fact → superseding correction → recall current fact (old record status preserved as superseded).
+
+**Evidence / final answer:** recall returns `Laptop budget is ₹75,000.` with provenance `chat://travel/2`; superseded id retains history. Live HTTP birthday path also showed `remember`/`recall`/`reminder` succeeding with fact `Mom's birthday is 15 May 2026.` and `.ics` artifacts before the answer worker failed (see limitation).
+
+### 3. Semantic document query (`semantic_document_prompt` / benchmark `attention_index`)
+
+**Prompt:** `Can a second Gemini key let two independent workers run together?`
+
+**Graph / indexing:** document chunked with Rohan-style semantic boundaries (vs fixed-word control), stored as `DOCUMENT_CHUNK`, recalled under scope.
+
+**Evidence / final answer:** top semantic hit cites the Gemini-quota heading; claim: yes — the second key has separate quota, and the gateway chooses keys while the graph chooses tasks.
+
+### 4. A2A waiting / resume (`run_a2a_proof.py`)
+
+**Prompt:** `Slow remote report: explain in two lines why an agent card is not permission to access local memory.`
+
+**Graph:** initial `waiting=["remote_specialist"]` → after remote completion `executed=["remote_specialist"]`, `finished=true`. Agent `remote-a2a-architecture-specialist`, skill `a2a_result`.
+
+**Ordered events:** `run_started` → patch wait `remote_specialist` → `a2a_task_completed` → patch resume → `run_resumed` → `task_started`/`task_succeeded` → `finish=true`.
+
+**Final result:** Agent Card advertises capabilities/transports only; it grants no local-memory authority; coordinator must authorize task context and validate the artifact.
+
+### Honest limitation (from the live HTTP benchmark trace)
+
+In `birthday_write` / `birthday_read`, durable memory and calendar nodes **succeeded** (facts stored, `.ics` artifacts written, recall returned birthday hits), but every `answer_with_evidence` node **failed** with `GLC /v1/chat` 502 because the configured Gemini model (`gemini-2.5-flash`) was unavailable. The graph still finished and journaled `task_failed`, yet the HTTP run reports *(no answer)*. A client that only reads the top-level answer misses the evidence already present on earlier nodes; `/v1/agent/runs` also has no top-level `evidence` array, so provenance stays buried in per-node results.
+
+**Floor reproduce commands**
+
+```bash
+cd ../S13Proof
+uv sync
+uv run pytest -q
+uv run python -c "import asyncio,json; from s13proof.core_scenarios.scenarios import run_all; print(json.dumps(asyncio.run(run_all()), indent=2, ensure_ascii=False))"
+uv run python run_a2a_proof.py --output a2a-proof.json
+# optional live HTTP floor (needs glc_v3 + S13Code serving):
+# uv run python run_benchmark.py --base-url http://127.0.0.1:8113 --output benchmark.md
+```
+
 ## Student contribution — durable A2A push receiver
 
 Waiting A2A graph nodes resume from durable inbound push callbacks at `POST /a2a/push`. Pushes are bearer-authenticated (optional HMAC), idempotent by `Idempotency-Key`, restart-safe via SQLite bindings/artifacts, and cancellation-safe so a late terminal push never resumes a cancelled node or leaks its artifact into the graph.
@@ -185,6 +243,11 @@ uv sync
 uv run ruff check .
 uv run pytest -q
 uv run pytest s13code/core/a2a_adapter/tests/test_durable_push_receiver.py s13code/core/a2a_adapter/tests/test_late_completion_after_cancel.py -q
+
+cd ../S13Proof
+uv sync
+uv run pytest -q
+uv run python run_a2a_proof.py --output a2a-proof.json
 ```
 
 Do not commit `.env`, credentials, personal memory, generated databases, unrestricted local paths, or proof/benchmark output containing private data. Use synthetic identities only.
