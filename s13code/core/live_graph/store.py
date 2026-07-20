@@ -71,6 +71,16 @@ class GraphStore:
             raise KeyError(run_id)
         return json.loads(row["context_json"])
 
+    def update_context(self, run_id: str, updates: dict[str, Any]) -> None:
+        """Merge updates into the run context. Used by approval endpoints to pass decisions to skills."""
+        with self.db:
+            row = self.db.execute("SELECT context_json FROM runs WHERE id=?", (run_id,)).fetchone()
+            if not row:
+                raise KeyError(run_id)
+            ctx = json.loads(row["context_json"])
+            ctx.update(updates)
+            self.db.execute("UPDATE runs SET context_json=? WHERE id=?", (json.dumps(ctx), run_id))
+
     def resume(self, run_id: str) -> None:
         with self.db:
             found = self.db.execute("SELECT 1 FROM runs WHERE id=?", (run_id,)).fetchone()

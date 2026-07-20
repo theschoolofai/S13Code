@@ -124,6 +124,186 @@ Add one subsection to this README in the same pull request. It must contain:
 
 Do not commit `.env`, credentials, personal memory, generated databases, unrestricted local paths, benchmark output containing private data, or provider responses containing secrets. Use synthetic identities in every proof.
 
+### Scope-Gated Memory Promotion with Contradiction Review
+
+When a user asks the agent to remember a fact for the whole team (tenant scope) or the whole project, the agent does not write silently. The live task graph parks at a `scope_gate` node and waits for a human approver to POST a decision. Approval commits the fact at the requested wide scope so every teammate's recall can see it; denial falls back to a user-scoped write that the requester can still retrieve but teammates cannot. Corrections are non-destructive: supersession stamps the old record `superseded` and inserts a new `current` record that traces its lineage. A `/forget` endpoint soft-expires records (stamps `valid_to`) and enforces that only the record's own tenant may call it.
+
+#### Exact API request
+
+```bash
+# Step 1 — trigger a wide-scope write
+curl -s http://127.0.0.1:8113/v1/agent/runs \
+  -H 'Content-Type: application/json' \
+  -d '{
+    "tenant_id": "course",
+    "prompt": "Remember for the whole team: our semantic chunking model is phi-4."
+  }'
+# → {"run_id": "run-abc123", "status": "waiting", "answer": null}
+
+# Step 2 — human approves
+curl -s -X POST http://127.0.0.1:8113/v1/agent/runs/run-abc123/approve \
+  -H 'Content-Type: application/json' \
+  -d '{
+    "approved": true,
+    "approved_by": "instructor",
+    "approver_tenant_id": "course"
+  }'
+```
+
+#### Graph and ordered event trace
+
+```
+nodes after Step 1:
+  recall       SUCCEEDED
+  remember     SUCCEEDED   result: {approval_required: true, target_scope: "tenant"}
+  scope_gate   WAITING
+
+events (sequence order):
+  1  task_started        recall
+  2  task_started        remember
+  3  task_succeeded      recall
+  4  task_succeeded      remember
+  5  graph_patched       add:[scope_gate]  connect:[remember→scope_gate]
+                         wait:[scope_gate]
+                         reason: "wide-scope write to tenant requires human approval"
+
+events after Step 2 (approve):
+  6  scope_approval_decided   approved=true  approved_by=instructor
+  7  graph_patched            resume:[scope_gate]
+                              reason: "approval decision: approved by instructor"
+  8  task_started             scope_gate
+  9  task_succeeded           scope_gate
+  10 task_started             answer
+  11 task_succeeded           answer
+```
+
+#### Final result
+
+```json
+{
+  "status": "completed",
+  "answer": "The team's semantic chunking model is phi-4.\nSource: api://agent/runs",
+  "nodes": {
+    "recall":     { "state": "succeeded" },
+    "remember":   { "state": "succeeded" },
+    "scope_gate": {
+      "state": "succeeded",
+      "result": {
+        "approved": true,
+        "approved_by": "instructor",
+        "written_scope": "tenant",
+        "fact": {
+          "id": "mem-xyz",
+          "kind": "fact",
+          "text": "our semantic chunking model is phi-4",
+          "scope": { "tenant_id": "course", "user_id": null }
+        }
+      }
+    },
+    "answer": { "state": "succeeded" }
+  }
+}
+```
+
+#### Evidence and provider / agent assignments
+
+| Node | Skill / provider | Role |
+|------|-----------------|------|
+| `recall` | `MemoryStore` (FAISS + SQLite) | Similarity search scoped to `tenant_id=course` before any LLM call |
+| `remember` | `MemoryStore` (scope check) | Detects wide scope, returns `approval_required` without writing |
+| `scope_gate` | `MemoryStore` (write) | Commits fact at tenant scope (approved) or user scope (denied); records `approved_by` in metadata |
+| `answer` | `glc_v3 → Gemini` | Composes grounded answer from scope_gate evidence; cites `Source:` URI |
+
+After approval, scoped recall confirms the fact is tenant-visible:
+
+```bash
+curl -s http://127.0.0.1:8113/v1/agent/memory/search \
+  -H 'Content-Type: application/json' \
+  -d '{"tenant_id": "course", "query": "chunking model"}'
+# hits: [{"text": "our semantic chunking model is phi-4", "sources": ["api://agent/runs"]}]
+```
+
+A user in a different tenant gets zero hits. A user-scoped fact written by `student-01` is invisible to `student-02` in the same tenant.
+
+#### Adversarial failures and fixes
+
+**Attack 1 — cross-tenant approval.**
+Actor in tenant `intruder` POSTs `/approve` with `approver_tenant_id: "intruder"` for a run belonging to tenant `course`.
+
+Before fix: `approver_tenant_id` was optional and unchecked → HTTP 200, fact written at tenant scope.  
+Fix: field is required (`str`, no default); endpoint checks it against `ctx["scope"]["tenant_id"]`.
+
+```bash
+curl -s -X POST http://127.0.0.1:8113/v1/agent/runs/run-abc123/approve \
+  -H 'Content-Type: application/json' \
+  -d '{"approved": true, "approved_by": "evil-actor", "approver_tenant_id": "intruder"}'
+# HTTP 403 — "approver tenant 'intruder' does not match run tenant 'course'"
+```
+
+**Attack 2 — omit `approver_tenant_id` to skip the tenant check.**
+
+Before fix: field defaulted to `None`, check was bypassed → HTTP 200.  
+Fix: Pydantic rejects the request before the handler runs.
+
+```bash
+curl -s -X POST http://127.0.0.1:8113/v1/agent/runs/run-abc123/approve \
+  -H 'Content-Type: application/json' \
+  -d '{"approved": true, "approved_by": "sneaky-caller"}'
+# HTTP 422 Unprocessable Entity
+```
+
+**Attack 3 — cross-scope forget.**
+Actor in tenant `intruder` calls `/forget` on a record owned by tenant `course`.
+
+Before fix: `/forget` accepted an empty body with no tenant check → HTTP 200, record expired.  
+Fix: `ForgetBody` requires `tenant_id`; endpoint compares it to `record.scope.tenant_id`.
+
+```bash
+# Attack — rejected
+curl -s -X POST http://127.0.0.1:8113/v1/agent/facts/mem-xyz/forget \
+  -H 'Content-Type: application/json' \
+  -d '{"tenant_id": "intruder"}'
+# HTTP 403 — "caller tenant 'intruder' does not match record tenant 'course'"
+
+# Legitimate owner succeeds
+curl -s -X POST http://127.0.0.1:8113/v1/agent/facts/mem-xyz/forget \
+  -H 'Content-Type: application/json' \
+  -d '{"tenant_id": "course"}'
+# {"status": "expired", "valid_to": "..."}
+```
+
+Adversarial tests live in `tests/test_adversarial_scope_gate.py`. Each test parks a real graph node, fires the attack, asserts the rejection status code, confirms graph state is unchanged, and then confirms a legitimate request still succeeds.
+
+#### Reproduce from a fresh checkout
+
+```bash
+# 1. Start glc_v3 on port 8111 — see glc_v3/README.md
+
+# 2. Install and start S13Code
+cd S13Code
+uv sync
+export GLC_BASE_URL=http://127.0.0.1:8111
+export S13_GATEWAY_PROVIDER=gemini        # or groq / nvidia / ollama
+export S13_SANDBOX_ROOT="$PWD/sandbox"
+uv run s13code serve &
+
+# 3. Full test suite (no live servers needed)
+uv run pytest -q
+# 48 passed
+
+# 4. Adversarial tests only
+uv run pytest tests/test_adversarial_scope_gate.py -v
+# 4 passed
+
+# 5. End-to-end proof (requires both servers live)
+cd ../S13Proof
+uv sync
+uv run python run_part2_proof.py
+# All 6 cases passed
+```
+
+All synthetic identities used throughout: `tenant_id=course`, `user_id=student-01`, `approved_by=instructor`. No credentials, `.env` values, personal memory, generated databases, or local absolute paths appear in any proof output or test fixture.
+
 ## License
 
 MIT. See `LICENSE`.
