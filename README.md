@@ -108,21 +108,86 @@ uv sync
 uv run pytest -q
 ```
 
-## Student contribution
+## Student contribution — durable A2A push receiver
 
-Fork the official [`theschoolofai/S13Code`](https://github.com/theschoolofai/S13Code) repository linked from Axiom, create a branch, implement one meaningful extension, and open one pull request against that repository. Do not open the Session 13 pull request against [`theschoolofai/glc_v3`](https://github.com/theschoolofai/glc_v3).
+Waiting A2A graph nodes resume from durable inbound push callbacks at `POST /a2a/push`. Pushes are bearer-authenticated (optional HMAC), idempotent by `Idempotency-Key`, restart-safe via SQLite bindings/artifacts, and cancellation-safe so a late terminal push never resumes a cancelled node or leaks its artifact into the graph.
 
-Add one subsection to this README in the same pull request. It must contain:
+**Exact prompt / API request**
 
-1. the user-visible capability,
-2. the exact prompt or API request,
-3. the graph and ordered event trace,
-4. the actual final result,
-5. evidence and provider/agent assignments,
-6. the adversarial failure and its fix,
-7. commands that reproduce the result from a fresh checkout.
+Delegated remote prompt (synthetic identity `student-01` / run `durable-a2a-push-proof-student-01`):
 
-Do not commit `.env`, credentials, personal memory, generated databases, unrestricted local paths, benchmark output containing private data, or provider responses containing secrets. Use synthetic identities in every proof.
+```text
+Slow remote report: explain in two lines why an agent card is not permission to access local memory.
+```
+
+Inbound push shape (headers required):
+
+```http
+POST /a2a/push
+A2A-Task-ID: <remote-task-id>
+Idempotency-Key: push-1
+Authorization: Bearer <callback-token>
+Content-Type: application/json
+
+{"jsonrpc":"2.0","method":"tasks/statusUpdate","params":{"kind":"task","id":"<remote-task-id>","status":{"state":"completed"},"artifacts":[{"artifactId":"report","parts":[{"kind":"text","text":"<artifact>"}]}]}}
+```
+
+In-repo proof (no external S13Proof script required):
+
+```bash
+uv run pytest s13code/core/a2a_adapter/tests/test_durable_push_receiver.py s13code/core/a2a_adapter/tests/test_late_completion_after_cancel.py -q
+```
+
+**Graph**
+
+- Initial: `finished=false`, `waiting=["remote_specialist"]`
+- After resume: `finished=true`, `executed=["remote_specialist"]`
+- Node `remote_specialist`: skill `a2a_result`, agent `remote-a2a-architecture-specialist`, state `succeeded`
+- Edges: `[]`
+
+**Ordered event trace**
+
+1. `run_started`
+2. `graph_patched` — add `["remote_specialist"]`, wait `["remote_specialist"]`
+3. `a2a_push_received` — authenticated terminal push accepted
+4. `a2a_task_completed` — waiting node resumed from durable push
+5. `run_resumed`
+6. `task_started` — skill `a2a_result`, agent `remote-a2a-architecture-specialist`
+7. `task_succeeded` — artifact joined from restart-safe snapshot
+8. `graph_patched` — `finish=true`
+
+**Final result**
+
+```text
+An Agent Card advertises capabilities and transports; it grants no local-memory authority.
+The coordinator must send only explicitly authorized task context and validate the returned artifact.
+```
+
+**Evidence and provider/agent assignments**
+
+- Evidence: remote completion artifact text (above); durable SQLite snapshot readable after store reopen; auth failure leaves the node waiting; duplicate `Idempotency-Key` does not double-resume
+- Agent: `remote-a2a-architecture-specialist`
+- Skill: `a2a_result`
+- Transport: official A2A gRPC `1.0` plus inbound `POST /a2a/push` (no LLM provider keys in S13Code; remote specialist in the proof is a deterministic task handler)
+
+**Adversarial failure and fix**
+
+- Attack: deliver an authenticated terminal `tasks/statusUpdate` push after the waiting node was cancelled (late result after cancellation).
+- Before fix: a naive receiver stored the late artifact and could join it via `result_skill` / resume.
+- After fix: `PushReceiver` ignores terminal pushes when the binding or node is `cancelled`; node stays cancelled and late artifact text never appears in results.
+- Test: `uv run pytest s13code/core/a2a_adapter/tests/test_late_completion_after_cancel.py -q`
+
+**Commands that reproduce from a fresh checkout**
+
+```bash
+cd S13Code
+uv sync
+uv run ruff check .
+uv run pytest -q
+uv run pytest s13code/core/a2a_adapter/tests/test_durable_push_receiver.py s13code/core/a2a_adapter/tests/test_late_completion_after_cancel.py -q
+```
+
+Do not commit `.env`, credentials, personal memory, generated databases, unrestricted local paths, or proof/benchmark output containing private data. Use synthetic identities only.
 
 ## License
 
