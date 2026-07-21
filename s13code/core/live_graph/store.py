@@ -225,6 +225,63 @@ class GraphStore:
                 raise KeyError(run_id)
             return self._event(run_id, kind, node_id, payload)
 
+    def record_approval_decision(
+        self, run_id: str, node_id: str, approved: bool, payload: dict[str, Any] | None = None
+    ) -> Event:
+        """Record a human approval or rejection event for a waiting node."""
+        kind = "human_approval_granted" if approved else "human_approval_denied"
+        event_payload = payload or {}
+        with self.db:
+            row = self.db.execute(
+                "SELECT state FROM nodes WHERE run_id=? AND id=?", (run_id, node_id)
+            ).fetchone()
+            if not row:
+                raise KeyError(f"unknown node {node_id!r} in run {run_id!r}")
+            if row["state"] != NodeState.WAITING:
+                raise GraphMutationError(
+                    f"cannot record approval for node {node_id}: state is {row['state']}, expected WAITING"
+                )
+            if approved:
+                self.db.execute(
+                    "UPDATE nodes SET state=? WHERE run_id=? AND id=?",
+                    (NodeState.PENDING, run_id, node_id),
+                )
+            else:
+                self.db.execute(
+                    "UPDATE nodes SET state=? WHERE run_id=? AND id=?",
+                    (NodeState.CANCELLED, run_id, node_id),
+                )
+                self._event(
+                    run_id,
+                    "task_cancelled",
+                    node_id,
+                    {"reason": "human approval denied", "was_running": False},
+                )
+            return self._event(run_id, kind, node_id, event_payload)
+
+    def reset_task_for_retry(self, run_id: str, node_id: str, attempt: int, reason: str = "") -> None:
+        """Reset a failed task back to PENDING state with incremented attempt metadata."""
+        with self.db:
+            row = self.db.execute(
+                "SELECT metadata_json FROM nodes WHERE run_id=? AND id=?", (run_id, node_id)
+            ).fetchone()
+            if not row:
+                raise KeyError(f"unknown node {node_id!r}")
+            metadata = json.loads(row["metadata_json"])
+            metadata["attempt"] = attempt
+            metadata["retry_reason"] = reason
+            self.db.execute(
+                "UPDATE nodes SET state=?, metadata_json=?, result_json=NULL WHERE run_id=? AND id=?",
+                (NodeState.PENDING, json.dumps(metadata), run_id, node_id),
+            )
+            self._event(
+                run_id,
+                "task_retry_scheduled",
+                node_id,
+                {"attempt": attempt, "reason": reason},
+            )
+
+
     def _event(self, run_id: str, kind: str, node_id: str | None, payload: dict[str, Any]) -> Event:
         cursor = self.db.execute("INSERT INTO events(run_id, kind, node_id, payload_json) VALUES (?, ?, ?, ?)",
                                  (run_id, kind, node_id, json.dumps(payload)))

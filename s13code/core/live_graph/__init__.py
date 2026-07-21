@@ -8,9 +8,12 @@ from .core import (
     NodeState,
     TaskSpec,
 )
-from .store import GraphStore
+from .retry_policy import RetryPolicy
+from .store import GraphMutationError, GraphStore
 
 __all__ = [
-    "Event", "GraphPatch", "GraphSnapshot", "GraphStore",
-    "LiveGraphExecutor", "NodeState", "TaskSpec",
+    "Event", "GraphPatch", "GraphSnapshot", "GraphStore", "GraphMutationError",
+    "LiveGraphExecutor", "NodeState", "TaskSpec", "RetryPolicy",
 ]
+
+
