@@ -14,4 +14,8 @@ htmlcov/
 benchmark.json
 benchmark.md
 a2a-proof.json
+part1_traces/
+assignment.txt
+lecture.txt
+Transcript.md
 .DS_Store

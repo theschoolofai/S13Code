@@ -32,6 +32,11 @@ class ResumeBody(BaseModel):
     run_id: str = Field(min_length=1, max_length=128)
 
 
+class ApprovalBody(BaseModel):
+    decision: str = Field(min_length=1, max_length=16, description="approve or deny")
+    comment: str | None = Field(default=None, max_length=4_000)
+
+
 class FactBody(ScopeBody):
     text: str = Field(min_length=1, max_length=20_000)
     source_uri: str
@@ -71,6 +76,25 @@ async def resume(run_id: str, request: Request):
                                  source_uri=None, source_author=None, run_id=run_id, resume=True)
     except KeyError:
         raise HTTPException(404, "run not found") from None
+    except RuntimeError as error:
+        raise HTTPException(503, str(error)) from error
+
+
+@router.post("/runs/{run_id}/approvals/{node_id}")
+async def decide_approval(run_id: str, node_id: str, body: ApprovalBody, request: Request):
+    """Human decision for a parked human_approval node (approve resumes, deny cancels)."""
+    runtime = request.app.state.s13_runtime
+    try:
+        return await runtime.apply_human_decision(
+            run_id=run_id, node_id=node_id, decision=body.decision, comment=body.comment,
+            llm=lambda prompt, system: gateway_text_llm(request.app, prompt, system),
+        )
+    except KeyError:
+        raise HTTPException(404, "run or approval node not found") from None
+    except PermissionError as error:
+        raise HTTPException(409, str(error)) from error
+    except ValueError as error:
+        raise HTTPException(400, str(error)) from error
     except RuntimeError as error:
         raise HTTPException(503, str(error)) from error
 

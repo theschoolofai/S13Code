@@ -112,17 +112,56 @@ uv run pytest -q
 
 Fork the official [`theschoolofai/S13Code`](https://github.com/theschoolofai/S13Code) repository linked from Axiom, create a branch, implement one meaningful extension, and open one pull request against that repository. Do not open the Session 13 pull request against [`theschoolofai/glc_v3`](https://github.com/theschoolofai/glc_v3).
 
-Add one subsection to this README in the same pull request. It must contain:
-
-1. the user-visible capability,
-2. the exact prompt or API request,
-3. the graph and ordered event trace,
-4. the actual final result,
-5. evidence and provider/agent assignments,
-6. the adversarial failure and its fix,
-7. commands that reproduce the result from a fresh checkout.
-
 Do not commit `.env`, credentials, personal memory, generated databases, unrestricted local paths, benchmark output containing private data, or provider responses containing secrets. Use synthetic identities in every proof.
+
+### Human-approval wait (live graph)
+
+**Capability.** Prompts that require human approval park a first-class `approval` node in `waiting`. No remember/answer (or other side-effect) nodes exist until a human calls the approval API. Approve resumes the node and expands the graph; deny cancels the gate and finishes the run with `status=denied`. Part 1 floor traces showed the planner had no approval surface for durable side effects; this extension adds that wait/resume path without dumping Part 1 artifacts into the PR.
+
+**Exact request.**
+
+```bash
+curl -s http://127.0.0.1:8113/v1/agent/runs \
+  -H 'Content-Type: application/json' \
+  -d '{
+    "tenant_id": "course",
+    "project_id": "s13-approval-live",
+    "user_id": "student-01",
+    "prompt": "Requires human approval: My mom'\''s birthday is 15 May 2026. Remember that."
+  }'
+```
+
+Parked response: `status=waiting`, `waiting_nodes=["approval"]`, graph nodes `{approval}` only.
+
+```bash
+curl -s http://127.0.0.1:8113/v1/agent/runs/<run-id>/approvals/approval \
+  -H 'Content-Type: application/json' \
+  -d '{"decision":"approve","comment":"synthetic-reviewer-ok"}'
+```
+
+**Graph and ordered events (live proof `run-08d8c81cf7f4`).**
+
+- Nodes after approve: `approval → remember → answer` (edges `approval→remember`, `remember→answer`; answer also cites the approval decision).
+- Event order: `run_started → graph_patched(wait=approval) → human_approval_granted → graph_patched(resume) → run_resumed → task_started/succeeded(approval) → graph_patched(add remember) → … → task_succeeded(answer) → graph_patched(finish)`.
+
+**Final result.** `status=completed`. Answer cited the approved, sourced fact (Gemini via `glc_v3`). Approval result: `{"decision":"approved","comment":"synthetic-reviewer-ok","agent":"human_approver"}`. Remember wrote `Mom's birthday is 15 May 2026.` with source `api://agent/runs`.
+
+**Evidence / assignments.** `trace.agents.approval.agent=human_approver`, `remember` / `answer` local skills; answer provider `gemini_1` / model `gemini-2.5-flash`. Evidence includes the human decision plus the promoted fact.
+
+**Adversarial failure and fix.** After `decision=deny`, a late `decision=approve` returns HTTP `409` (`node 'approval' is cancelled, not waiting`). The cancelled gate is not resumed; `remember`/`answer` never appear. Covered by `tests/test_human_approval.py::test_adversarial_approve_after_deny_is_rejected`.
+
+**Reproduce from a fresh checkout.**
+
+```bash
+uv sync
+uv run ruff check .
+uv run pytest -q tests/test_human_approval.py
+
+# Live path (glc_v3 on :8111):
+uv run s13code serve
+# then the two curl requests above (park → approve). For deny + late-approve 409:
+# POST .../approvals/approval {"decision":"deny"} then the same URL with approve.
+```
 
 ## License
 
