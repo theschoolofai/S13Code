@@ -57,10 +57,27 @@ def sandbox_files(path: str, *, suffix: str = ".md") -> list[Path]:
     return sorted(item for item in candidate.iterdir() if item.is_file() and item.suffix.lower() == suffix.lower())
 
 
-async def fetch_url(url: str, *, max_chars: int = 60_000) -> dict:
-    parsed = urlparse(url)
-    if parsed.scheme not in {"http", "https"}:
-        raise ValueError("fetch_url permits only http(s)")
+async def _crawl4ai_fetch(url: str) -> dict:
+    """Render with headless Chromium and return markdown.
+
+    A plain GET is rejected with 403 by sites that filter on a bot User-Agent
+    (Wikipedia and realpython both do). Rendering as a real browser is what
+    Session 8's researcher used, and it is the only path that reaches them.
+    """
+    from crawl4ai import AsyncWebCrawler
+
+    async with AsyncWebCrawler(verbose=False) as crawler:
+        result = await crawler.arun(url=url)
+    # r.markdown is a str subclass whose real payload sits on a private field,
+    # so pull the raw string out before it reaches Pydantic.
+    markdown = result.markdown
+    raw = (getattr(markdown, "raw_markdown", None) or getattr(markdown, "fit_markdown", None)
+           or markdown or result.cleaned_html or result.html or "")
+    return {"url": str(getattr(result, "url", url)), "status": int(getattr(result, "status_code", None) or 200),
+            "content_type": "text/markdown", "text": str(raw)}
+
+
+async def _httpx_fetch(url: str) -> dict:
     async with httpx.AsyncClient(timeout=30, follow_redirects=True,
                                  headers={"User-Agent": "GLC-S13/0.3 educational-agent"}) as client:
         response = await client.get(url)
@@ -71,7 +88,23 @@ async def fetch_url(url: str, *, max_chars: int = 60_000) -> dict:
     else:
         text = response.text
     return {"url": str(response.url), "status": response.status_code,
-            "content_type": content_type, "text": text[:max_chars], "truncated": len(text) > max_chars}
+            "content_type": content_type, "text": text}
+
+
+async def fetch_url(url: str, *, max_chars: int = 60_000) -> dict:
+    parsed = urlparse(url)
+    if parsed.scheme not in {"http", "https"}:
+        raise ValueError("fetch_url permits only http(s)")
+    try:
+        fetched = await _crawl4ai_fetch(url)
+    except Exception:
+        # Chromium missing or the render failed — the plain GET still serves
+        # every host that does not bot-filter, so degrade rather than fail.
+        fetched = await _httpx_fetch(url)
+    if not fetched["text"].strip():
+        fetched = await _httpx_fetch(url)
+    text = fetched["text"]
+    return {**fetched, "text": text[:max_chars], "truncated": len(text) > max_chars}
 
 
 class _DDGParser(HTMLParser):
