@@ -45,6 +45,79 @@ class DurablePushConfigs:
         cur=self.db.execute("delete from a2a_push where task_id=? and id=?",(task_id,ident)); self.db.commit(); return bool(cur.rowcount)
 
 
+class DurableRemoteTasks:
+    """Which remote task each waiting node is waiting for, across a restart.
+
+    ``DurablePushConfigs`` above persists push *configs* — where to deliver a
+    notification. It does not persist the node↔task mapping, so a process that
+    dies mid-task leaves the graph node durably WAITING with nothing left that
+    knows what it was waiting for: the node waits forever. This table closes
+    that gap, and records delivered push ids so a replayed webhook resumes a
+    node at most once.
+    """
+    def __init__(self, path: str | Path = ":memory:") -> None:
+        self.db = sqlite3.connect(path)
+        self.db.execute("create table if not exists a2a_node_tasks(run_id text,node_id text,"
+                        "remote_task_id text,task_blob blob,resolved int default 0,primary key(run_id,node_id))")
+        self.db.execute("create table if not exists a2a_push_seen(push_id text primary key,run_id text,node_id text)")
+        self.db.commit()
+
+    def close(self) -> None:
+        self.db.close()
+
+    def put(self, run_id: str, node_id: str, remote_task_id: str) -> None:
+        self.db.execute("insert or replace into a2a_node_tasks(run_id,node_id,remote_task_id,resolved) "
+                        "values(?,?,?,0)", (run_id, node_id, remote_task_id)); self.db.commit()
+
+    def remote_task_id(self, run_id: str, node_id: str) -> str | None:
+        row = self.db.execute("select remote_task_id from a2a_node_tasks where run_id=? and node_id=?",
+                              (run_id, node_id)).fetchone()
+        return row[0] if row else None
+
+    def resolve(self, run_id: str, node_id: str, task: p.Task) -> None:
+        self.db.execute("update a2a_node_tasks set task_blob=?,resolved=1 where run_id=? and node_id=?",
+                        (task.SerializeToString(), run_id, node_id)); self.db.commit()
+
+    def result(self, run_id: str, node_id: str) -> p.Task | None:
+        row = self.db.execute("select task_blob from a2a_node_tasks where run_id=? and node_id=? and resolved=1",
+                              (run_id, node_id)).fetchone()
+        if not row or row[0] is None:
+            return None
+        task = p.Task(); task.ParseFromString(row[0]); return task
+
+    def unresolved(self) -> list[tuple[str, str, str]]:
+        """(run_id, node_id, remote_task_id) for every node still awaiting a result."""
+        return [(r[0], r[1], r[2]) for r in
+                self.db.execute("select run_id,node_id,remote_task_id from a2a_node_tasks where resolved=0")]
+
+    def claim_push(self, push_id: str, run_id: str, node_id: str) -> bool:
+        """True the first time a push id is seen; False for a replay."""
+        try:
+            self.db.execute("insert into a2a_push_seen values(?,?,?)", (push_id, run_id, node_id)); self.db.commit()
+            return True
+        except sqlite3.IntegrityError:
+            return False
+
+
+class _DurableMapping:
+    """Dict-shaped read/write view over :class:`DurableRemoteTasks`.
+
+    Keeps the ``bridge.remote_ids[(run_id, node_id)]`` shape the graph and the
+    hardening tests already use, while the bytes live in SQLite.
+    """
+    def __init__(self, tasks: DurableRemoteTasks, reader, writer) -> None:
+        self.tasks, self._read, self._write = tasks, reader, writer
+    def __getitem__(self, key):
+        found = self._read(*key)
+        if found is None: raise KeyError(key)
+        return found
+    def __setitem__(self, key, value): self._write(*key, value)
+    def __contains__(self, key) -> bool: return self._read(*key) is not None
+    def get(self, key, default=None):
+        found = self._read(*key)
+        return default if found is None else found
+
+
 class OfficialA2AServicer(pb_grpc.A2AServiceServicer):
     def __init__(self, core: A2ADemoServer, pushes: DurablePushConfigs, *, bearer_tokens: set[str] | None = None,
                  api_keys: set[str] | None = None) -> None:
@@ -110,23 +183,86 @@ class GraphA2ARemote:
 
 
 class A2AGraphBridge:
-    """Durable graph seam: remote subscriptions resume deliberately waiting nodes."""
-    def __init__(self, remote: GraphA2ARemote) -> None:
-        self.remote, self.remote_ids, self.results = remote, {}, {}
+    """Durable graph seam: remote subscriptions resume deliberately waiting nodes.
 
-    async def dispatch_waiting(self, store, run_id: str, node_id: str, request: p.SendMessageRequest) -> p.Task:
+    Three ways a waiting node can be resumed, all landing on :meth:`_settle`:
+
+    * :meth:`dispatch_waiting` — start and hold the subscription open. Simple,
+      but the coroutine lives for the whole remote task.
+    * :meth:`dispatch_parked` — start, persist the mapping, return. Nothing is
+      held open; the node is resumed later by a push or by reconciliation.
+    * :meth:`reconcile` — after a restart, ask the remote for the current state
+      of every mapping that never resolved.
+    """
+    def __init__(self, remote: GraphA2ARemote, tasks: DurableRemoteTasks | None = None) -> None:
+        self.remote = remote
+        self.tasks = tasks or DurableRemoteTasks()
+        self.remote_ids = _DurableMapping(self.tasks, self.tasks.remote_task_id, self.tasks.put)
+        self.results = _DurableMapping(self.tasks, self.tasks.result, self.tasks.resolve)
+
+    def _require_waiting(self, store, run_id: str, node_id: str) -> None:
         if store.node_state(run_id, node_id) != NodeState.WAITING:
             raise ValueError(f"graph node {node_id} must be waiting before A2A dispatch")
-        started = await self.remote.start(request)
-        self.remote_ids[(run_id, node_id)] = started.id
-        final = await self.remote.wait(started.id)
-        self.results[(run_id, node_id)] = final
+
+    def _settle(self, store, run_id: str, node_id: str, final: p.Task) -> p.Task:
+        """Record the remote outcome and resume the node, at most once."""
+        self.tasks.resolve(run_id, node_id, final)
         event = store.record_external_event(run_id, "a2a_task_completed", node_id,
                                             {"remote_task_id": final.id, "state": final.status.state})
         if store.node_state(run_id, node_id) == NodeState.WAITING:
             store.apply_patch(run_id, GraphPatch(resume=(node_id,), reason="official A2A subscription completed"),
                               trigger_event=event.sequence)
         return final
+
+    async def dispatch_waiting(self, store, run_id: str, node_id: str, request: p.SendMessageRequest) -> p.Task:
+        self._require_waiting(store, run_id, node_id)
+        started = await self.remote.start(request)
+        self.tasks.put(run_id, node_id, started.id)
+        final = await self.remote.wait(started.id)
+        return self._settle(store, run_id, node_id, final)
+
+    async def dispatch_parked(self, store, run_id: str, node_id: str, request: p.SendMessageRequest) -> str:
+        """Start the remote task and return its id without holding a stream open.
+
+        The node stays WAITING with the mapping on disk, so the process may exit
+        here and still resume the node later.
+        """
+        self._require_waiting(store, run_id, node_id)
+        started = await self.remote.start(request)
+        self.tasks.put(run_id, node_id, started.id)
+        store.record_external_event(run_id, "a2a_task_dispatched", node_id, {"remote_task_id": started.id})
+        return started.id
+
+    def on_push(self, store, run_id: str, node_id: str, final: p.Task, *, push_id: str) -> bool:
+        """Resume a parked node from a push notification. Replays are ignored.
+
+        Returns True when this push resumed the node, False when it was a
+        duplicate ``push_id`` or the node was already resolved by another path.
+        """
+        if not self.tasks.claim_push(push_id, run_id, node_id):
+            store.record_external_event(run_id, "a2a_push_replayed", node_id,
+                                        {"push_id": push_id, "remote_task_id": final.id})
+            return False
+        if self.tasks.result(run_id, node_id) is not None:
+            return False
+        self._settle(store, run_id, node_id, final)
+        return True
+
+    async def reconcile(self, store) -> list[tuple[str, str]]:
+        """Re-attach to every unresolved mapping after a restart.
+
+        Returns the (run_id, node_id) pairs that were resumed.
+        """
+        resumed = []
+        for run_id, node_id, remote_task_id in self.tasks.unresolved():
+            if store.node_state(run_id, node_id) != NodeState.WAITING:
+                continue
+            final = await self.remote.wait(remote_task_id)
+            if final is None:
+                continue
+            self._settle(store, run_id, node_id, final)
+            resumed.append((run_id, node_id))
+        return resumed
 
     async def result_skill(self, task) -> dict:
         final = self.results[(task.input["run_id"], task.id)]
