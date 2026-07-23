@@ -2,6 +2,8 @@ from __future__ import annotations
 
 import pytest
 
+from go_peer_util import running_go_peer
+
 
 @pytest.fixture(autouse=True)
 def _isolated_state(monkeypatch, tmp_path):
@@ -18,3 +20,21 @@ def app_client():
 
     with TestClient(app) as client:
         yield client
+
+
+@pytest.fixture(scope="module")
+def go_peer_base_url():
+    with running_go_peer() as base:
+        yield base
+
+
+@pytest.fixture(scope="module")
+def go_peer_authed_base_url():
+    with running_go_peer(GO_PEER_BEARER="go-peer-test-token") as base:
+        yield base
+
+
+@pytest.fixture
+def go_peer_push_base_url():
+    with running_go_peer(GO_PEER_PUSH_SIGNING_SECRET="webhook-secret") as base:
+        yield base

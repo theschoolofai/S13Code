@@ -1,0 +1,32 @@
+{
+  "name": "S13 Go A2A peer",
+  "description": "Minimal non-Python A2A 1.0 JSON-RPC worker for interop proofs",
+  "version": "0.1.0",
+  "supportedInterfaces": [
+    {
+      "url": "http://127.0.0.1:8200/a2a",
+      "protocolBinding": "JSONRPC",
+      "protocolVersion": "1.0"
+    }
+  ],
+  "capabilities": {
+    "streaming": true,
+    "pushNotifications": true
+  },
+  "defaultInputModes": ["text/plain"],
+  "defaultOutputModes": ["text/plain"],
+  "skills": [
+    {
+      "id": "echo",
+      "name": "Echo",
+      "description": "Returns the input text as an artifact",
+      "tags": ["test"]
+    },
+    {
+      "id": "slow",
+      "name": "Slow",
+      "description": "Sleeps then returns; used for cancel and late-result proofs",
+      "tags": ["test", "cancel"]
+    }
+  ]
+}

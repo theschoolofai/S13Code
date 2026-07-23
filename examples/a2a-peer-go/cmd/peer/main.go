@@ -1,0 +1,66 @@
+package main
+
+import (
+	"fmt"
+	"log"
+	"net"
+	"net/http"
+	"os"
+	"strings"
+
+	"github.com/theschoolofai/S13Code/examples/a2a-peer-go/internal/card"
+	"github.com/theschoolofai/S13Code/examples/a2a-peer-go/internal/server"
+)
+
+func main() {
+	addr := envOr("GO_PEER_ADDR", ":8200")
+	bearer := os.Getenv("GO_PEER_BEARER")
+	dbPath := envOr("GO_PEER_DB", "")
+	baseURL := envOr("GO_PEER_BASE_URL", defaultBaseURL(addr))
+
+	agentCard, err := card.Default(baseURL)
+	if err != nil {
+		log.Fatalf("agent card: %v", err)
+	}
+	if err := agentCard.Validate(); err != nil {
+		log.Fatalf("agent card invalid: %v", err)
+	}
+
+	srv, err := server.New(server.Config{
+		BaseURL:           baseURL,
+		Bearer:            bearer,
+		DBPath:            dbPath,
+		Card:              agentCard,
+		PushSigningSecret: os.Getenv("GO_PEER_PUSH_SIGNING_SECRET"),
+	})
+	if err != nil {
+		log.Fatalf("server: %v", err)
+	}
+	defer srv.Close()
+	srv.Start()
+
+	log.Printf("a2a-peer-go listening on %s (base=%s card=%s db=%q)", addr, baseURL, agentCard.SupportedInterfaces[0].URL, dbPath)
+	if err := http.ListenAndServe(addr, srv.Handler()); err != nil {
+		log.Fatal(err)
+	}
+}
+
+func envOr(key, fallback string) string {
+	if value := strings.TrimSpace(os.Getenv(key)); value != "" {
+		return value
+	}
+	return fallback
+}
+
+func defaultBaseURL(addr string) string {
+	host := addr
+	if strings.HasPrefix(addr, ":") {
+		host = "127.0.0.1" + addr
+	} else if h, p, err := net.SplitHostPort(addr); err == nil {
+		if h == "" || h == "0.0.0.0" {
+			h = "127.0.0.1"
+		}
+		host = net.JoinHostPort(h, p)
+	}
+	return fmt.Sprintf("http://%s", host)
+}

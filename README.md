@@ -124,6 +124,80 @@ Add one subsection to this README in the same pull request. It must contain:
 
 Do not commit `.env`, credentials, personal memory, generated databases, unrestricted local paths, benchmark output containing private data, or provider responses containing secrets. Use synthetic identities in every proof.
 
+## Extension: non-Python Go A2A peer (Part 2 + Part 3)
+
+### 1. User-visible capability
+
+S13 discovers and delegates work to a foreign **Go** A2A 1.0 JSON-RPC peer
+(`examples/a2a-peer-go`). The peer never receives `MemoryStore`, gateway
+credentials, or cross-tenant scope — only the explicit task text.
+
+### 2. Exact prompt / API
+
+```bash
+# Terminal A — Go peer
+cd examples/a2a-peer-go
+GO_PEER_DB=/tmp/go-peer.sqlite go run ./cmd/peer
+
+# Terminal B — S13 (after glc_v3 is up)
+export S13_A2A_GO_PEER=http://127.0.0.1:8200
+uv run s13code serve
+```
+
+```bash
+curl -s http://127.0.0.1:8113/v1/agent/runs \
+  -H 'Content-Type: application/json' \
+  -d '{
+    "tenant_id": "acme",
+    "project_id": "demo",
+    "user_id": "rohan",
+    "prompt": "delegate to go peer: hello from graph"
+  }'
+```
+
+### 3. Graph and ordered event trace
+
+A successful delegation run looks like:
+
+```text
+events: run_started → graph_patched → task_started(go_peer) → task_succeeded(go_peer)
+        → graph_patched → task_started(answer) → task_succeeded(answer) → graph_patched(finish)
+nodes:  go_peer=succeeded, answer=succeeded
+```
+
+### 4–5. Final result, evidence, agents
+
+- `go_peer` result text: `done: hello from graph` with source `a2a://go-peer/<task-id>`
+- Answer worker cites that remote evidence (`kind=a2a_remote`)
+- Agent assignment: `go_peer` skill / `go_a2a_delegate`; answer via gateway LLM
+
+### 6. Adversarial failure and fix
+
+**Attack:** local cancel fence without notifying the peer; peer still completes with an artifact.
+
+| Mode | Flag | Outcome |
+|---|---|---|
+| Before fix | `accept_late_completions=True` | leaks `completed` + artifact |
+| After fix | default | `discarded_late_completion`, empty text, `canceled` |
+
+### 7. Reproduce from a fresh checkout
+
+```bash
+uv sync --dev
+cd examples/a2a-peer-go && go test ./... && cd ../..
+S13_REQUIRE_GO_PEER=1 uv run pytest -m go_peer -q
+S13_REQUIRE_GO_PEER=1 uv run python scripts/prove_go_a2a_peer.py
+```
+
+Proof checklist covered by the script and `-m go_peer` tests: discovery, JSONRPC/1.0
+negotiation, auth failure, progress, completion artifact, cancellation, duplicate push
+suppression, process restart, memory isolation, Part 3 late-completion discard.
+
+Without Go on `PATH`, `-m go_peer` tests **skip** unless `S13_REQUIRE_GO_PEER=1`
+(then they fail). CI runs a dedicated `go-peer` job with Go installed.
+
+See [`examples/a2a-peer-go/README.md`](examples/a2a-peer-go/README.md) for peer env vars and surface.
+
 ## License
 
 MIT. See `LICENSE`.
