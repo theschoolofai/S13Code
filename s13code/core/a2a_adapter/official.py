@@ -66,8 +66,11 @@ class DurableRemoteTasks:
         self.db.close()
 
     def put(self, run_id: str, node_id: str, remote_task_id: str) -> None:
-        self.db.execute("insert or replace into a2a_node_tasks(run_id,node_id,remote_task_id,resolved) "
-                        "values(?,?,?,0)", (run_id, node_id, remote_task_id)); self.db.commit()
+        # Never downgrade a row that is already resolved: a push can legitimately
+        # land before the dispatching call has returned its own task id.
+        self.db.execute("insert into a2a_node_tasks(run_id,node_id,remote_task_id,resolved) values(?,?,?,0) "
+                        "on conflict(run_id,node_id) do update set remote_task_id=excluded.remote_task_id "
+                        "where resolved=0", (run_id, node_id, remote_task_id)); self.db.commit()
 
     def remote_task_id(self, run_id: str, node_id: str) -> str | None:
         row = self.db.execute("select remote_task_id from a2a_node_tasks where run_id=? and node_id=?",
@@ -75,8 +78,12 @@ class DurableRemoteTasks:
         return row[0] if row else None
 
     def resolve(self, run_id: str, node_id: str, task: p.Task) -> None:
-        self.db.execute("update a2a_node_tasks set task_blob=?,resolved=1 where run_id=? and node_id=?",
-                        (task.SerializeToString(), run_id, node_id)); self.db.commit()
+        # Upsert rather than update: an at-least-once push may be the first
+        # thing that ever tells this process the task id.
+        self.db.execute("insert into a2a_node_tasks(run_id,node_id,remote_task_id,task_blob,resolved) "
+                        "values(?,?,?,?,1) on conflict(run_id,node_id) do update set "
+                        "task_blob=excluded.task_blob,resolved=1",
+                        (run_id, node_id, task.id, task.SerializeToString())); self.db.commit()
 
     def result(self, run_id: str, node_id: str) -> p.Task | None:
         row = self.db.execute("select task_blob from a2a_node_tasks where run_id=? and node_id=? and resolved=1",
@@ -89,6 +96,17 @@ class DurableRemoteTasks:
         """(run_id, node_id, remote_task_id) for every node still awaiting a result."""
         return [(r[0], r[1], r[2]) for r in
                 self.db.execute("select run_id,node_id,remote_task_id from a2a_node_tasks where resolved=0")]
+
+    def locate(self, remote_task_id: str) -> tuple[str, str] | None:
+        """Which local node is waiting for this remote task, if any.
+
+        An inbound push carries the remote's task id and nothing about our
+        graph, so the receiver needs this direction of the mapping to find the
+        node it is allowed to resume.
+        """
+        row = self.db.execute("select run_id,node_id from a2a_node_tasks where remote_task_id=?",
+                              (remote_task_id,)).fetchone()
+        return (row[0], row[1]) if row else None
 
     def claim_push(self, push_id: str, run_id: str, node_id: str) -> bool:
         """True the first time a push id is seen; False for a replay."""
@@ -132,8 +150,15 @@ class OfficialA2AServicer(pb_grpc.A2AServiceServicer):
             await context.abort(grpc.StatusCode.UNAUTHENTICATED,"A2A transport authentication required")
     @staticmethod
     def _params(request: p.SendMessageRequest) -> dict:
-        return {"message":{"messageId":request.message.message_id,"contextId":request.message.context_id,
+        params={"message":{"messageId":request.message.message_id,"contextId":request.message.context_id,
                 "parts":[{"kind":"text","text":x.text} for x in request.message.parts if x.HasField("text")]}}
+        # Carry an async-push registration across the gRPC binding. Without
+        # this the caller can only learn the outcome by holding a subscription
+        # open, which is exactly the coupling a parked node exists to avoid.
+        push=request.configuration.task_push_notification_config
+        if push.url:
+            params["configuration"]={"pushNotificationConfig":{"url":push.url,"token":push.token}}
+        return params
     async def SendMessage(self, request, context):
         await self._auth(context)
         result=await self.core.send(self._params(request)); return p.SendMessageResponse(task=_task(self.core.tasks[result["id"]]))
@@ -171,15 +196,22 @@ class OfficialA2AServicer(pb_grpc.A2AServiceServicer):
 
 
 class GraphA2ARemote:
-    """The only surface a live graph needs: start, wait/resume, cancel."""
-    def __init__(self, stub): self.stub=stub
-    async def start(self, request: p.SendMessageRequest) -> p.Task: return (await self.stub.SendMessage(request)).task
+    """The only surface a live graph needs: start, wait/resume, cancel.
+
+    ``metadata`` is sent on every call so a remote that requires transport
+    authentication (bearer or API key) can be reached without the graph
+    knowing anything about credentials.
+    """
+    def __init__(self, stub, metadata: tuple[tuple[str, str], ...] = ()): self.stub, self.metadata = stub, metadata
+    async def start(self, request: p.SendMessageRequest) -> p.Task:
+        return (await self.stub.SendMessage(request, metadata=self.metadata)).task
     async def wait(self, task_id: str) -> p.Task:
         final=None
-        async for event in self.stub.SubscribeToTask(p.SubscribeToTaskRequest(id=task_id)):
+        async for event in self.stub.SubscribeToTask(p.SubscribeToTaskRequest(id=task_id), metadata=self.metadata):
             final=event.task
         return final
-    async def cancel(self, task_id: str) -> p.Task: return await self.stub.CancelTask(p.CancelTaskRequest(id=task_id))
+    async def cancel(self, task_id: str) -> p.Task:
+        return await self.stub.CancelTask(p.CancelTaskRequest(id=task_id), metadata=self.metadata)
 
 
 class A2AGraphBridge:
@@ -266,8 +298,12 @@ class A2AGraphBridge:
 
     async def result_skill(self, task) -> dict:
         final = self.results[(task.input["run_id"], task.id)]
+        text = "\n".join(part.text for artifact in final.artifacts for part in artifact.parts if part.text)
+        # The artifact is remote output: it is returned as evidence carrying its
+        # own provenance, never as an instruction the local planner obeys.
         return {"remote_task_id": final.id, "state": final.status.state,
-                "artifacts": [artifact.artifact_id for artifact in final.artifacts]}
+                "artifacts": [artifact.artifact_id for artifact in final.artifacts],
+                "text": text, "source_uri": f"a2a://{final.id}"}
 
     async def cancel_node(self, store, run_id: str, node_id: str) -> p.Task:
         remote_id = self.remote_ids[(run_id, node_id)]
@@ -275,6 +311,45 @@ class A2AGraphBridge:
         store.record_external_event(run_id, "a2a_task_cancelled", node_id,
                                     {"remote_task_id": remote_id, "state": final.status.state})
         return final
+
+
+class GraphDelegation:
+    """Everything the local runtime needs to hand one node to a remote agent.
+
+    The runtime stays free of protobuf and of push credentials: it knows a node
+    id and one sentence of task text. That is deliberate — the bounded text is
+    the *only* thing that crosses the boundary, so local memory evidence cannot
+    ride along even by accident.
+    """
+    def __init__(self, bridge: A2AGraphBridge, *, push_url: str | None = None,
+                 push_token: str | None = None) -> None:
+        self.bridge, self.push_url, self.push_token = bridge, push_url, push_token
+
+    @property
+    def result_skill(self):
+        return self.bridge.result_skill
+
+    #: Correlation carried in the A2A context id, so a push that overtakes our
+    #: own dispatch bookkeeping still names the node it belongs to.
+    CONTEXT_SEPARATOR = "::"
+
+    @classmethod
+    def context_id(cls, run_id: str, node_id: str) -> str:
+        return f"{run_id}{cls.CONTEXT_SEPARATOR}{node_id}"
+
+    @classmethod
+    def parse_context_id(cls, context_id: str) -> tuple[str, str] | None:
+        run_id, separator, node_id = context_id.partition(cls.CONTEXT_SEPARATOR)
+        return (run_id, node_id) if separator and run_id and node_id else None
+
+    async def delegate(self, store, run_id: str, node_id: str, text: str) -> str:
+        request = p.SendMessageRequest(message=p.Message(
+            message_id=f"{run_id}:{node_id}", context_id=self.context_id(run_id, node_id),
+            role=p.ROLE_USER, parts=[p.Part(text=text)]))
+        if self.push_url:
+            config = request.configuration.task_push_notification_config
+            config.url, config.token = self.push_url, self.push_token or ""
+        return await self.bridge.dispatch_parked(store, run_id, node_id, request)
 
 
 class OfficialA2AServer:

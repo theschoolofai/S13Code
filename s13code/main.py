@@ -6,20 +6,26 @@ Python imports or database files.
 """
 from __future__ import annotations
 
+import asyncio
 import os
 import time
 from contextlib import asynccontextmanager
 from pathlib import Path
 
+import grpc
 import httpx
 from dotenv import load_dotenv
 from fastapi import FastAPI, HTTPException, Request
+
+from a2a.types import a2a_pb2_grpc as pb_grpc
 
 ROOT = Path(__file__).resolve().parents[1]
 load_dotenv(ROOT / ".env")
 
 from s13code import a2a_routes, routes  # noqa: E402
-from s13code.core.a2a_adapter.official import OfficialA2AServer  # noqa: E402
+from s13code.core.a2a_adapter.official import (  # noqa: E402
+    A2AGraphBridge, DurableRemoteTasks, GraphA2ARemote, GraphDelegation, OfficialA2AServer)
+from s13code.core.a2a_adapter.push_receiver import DurablePushReceiver  # noqa: E402
 from s13code.core.a2a_adapter.server import A2ADemoServer  # noqa: E402
 from s13code.core.a2a_adapter.trust import sign_card  # noqa: E402
 from s13code.core.memory import MemoryScope  # noqa: E402
@@ -70,7 +76,7 @@ async def lifespan(app: FastAPI):
         result = await app.state.s13_runtime.run(
             prompt=text, scope=MemoryScope("a2a", "inbound", "remote-agent", "s13code"),
             llm=lambda prompt, system: app.state.gateway.complete(prompt, system),
-            source_uri="a2a://inbound/task", source_author="remote-agent",
+            source_uri="a2a://inbound/task", source_author="remote-agent", delegate=False,
         )
         if result["status"] != "completed":
             raise RuntimeError("live graph completed without an answer")
@@ -86,15 +92,60 @@ async def lifespan(app: FastAPI):
     )
     await app.state.s13_a2a.start()
     app.state.s13_a2a_grpc = None
+    app.state.s13_a2a_channel = None
+    app.state.s13_a2a_push_receiver = None
+    app.state.s13_a2a_continuations = {}
+    app.state.s13_a2a_reconcile = None
     if os.getenv("S13_A2A_GRPC_ENABLED", "1").lower() not in {"0", "false", "no"}:
         app.state.s13_a2a_grpc = OfficialA2AServer(
             app.state.s13_a2a, data_dir / "a2a.sqlite",
             address=f"127.0.0.1:{int(os.getenv('S13_A2A_GRPC_PORT', '8114'))}",
             bearer_tokens=bearers, api_keys=api_keys,
         )
-        await app.state.s13_a2a_grpc.start()
+        target = await app.state.s13_a2a_grpc.start()
+
+        # The federation peer. S13_A2A_REMOTE_TARGET points this at a different
+        # organisation's agent; unset, the peer is this service's own official
+        # gRPC surface, which proves the protocol and the trust boundary but
+        # not cross-org identity.
+        peer = os.getenv("S13_A2A_REMOTE_TARGET", target)
+        metadata = (("authorization", f"bearer {sorted(bearers)[0]}"),) if bearers else ()
+        app.state.s13_a2a_channel = grpc.aio.insecure_channel(peer)
+        bridge = A2AGraphBridge(
+            GraphA2ARemote(pb_grpc.A2AServiceStub(app.state.s13_a2a_channel), metadata),
+            DurableRemoteTasks(data_dir / "a2a-remote-tasks.sqlite"),
+        )
+        receiver_token = os.getenv("S13_A2A_PUSH_RECEIVER_TOKEN")
+        app.state.s13_runtime.a2a = GraphDelegation(
+            bridge, push_url=f"{base_url}/v1/a2a/push", push_token=receiver_token)
+
+        async def continue_run(run_id: str) -> str:
+            """Finish a resumed run out-of-band so the webhook returns fast."""
+            async def finish() -> None:
+                await app.state.s13_runtime.run(
+                    prompt=None, scope=None, llm=lambda prompt, system: app.state.gateway.complete(prompt, system),
+                    source_uri=None, source_author=None, run_id=run_id, resume=True)
+            app.state.s13_a2a_continuations[run_id] = asyncio.create_task(finish())
+            return "scheduled"
+
+        app.state.s13_a2a_push_receiver = DurablePushReceiver(
+            bridge, app.state.s13_runtime.graph,
+            signing_secret=os.getenv("S13_A2A_PUSH_SIGNING_SECRET"), receiver_token=receiver_token,
+            continuation=continue_run)
+
+        async def reconcile_after_restart() -> None:
+            """Re-attach to delegations this process inherited from a dead one."""
+            for run_id, _ in await bridge.reconcile(app.state.s13_runtime.graph):
+                await continue_run(run_id)
+        app.state.s13_a2a_reconcile = asyncio.create_task(reconcile_after_restart())
     app.state.started_at = time.time()
     yield
+    for continuation in list(app.state.s13_a2a_continuations.values()):
+        continuation.cancel()
+    if app.state.s13_a2a_reconcile:
+        app.state.s13_a2a_reconcile.cancel()
+    if app.state.s13_a2a_channel:
+        await app.state.s13_a2a_channel.close()
     if app.state.s13_a2a_grpc:
         await app.state.s13_a2a_grpc.stop()
     await app.state.s13_a2a.close()
