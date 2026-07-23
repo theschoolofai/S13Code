@@ -26,6 +26,9 @@ class ScopeBody(BaseModel):
 
 class RunBody(ScopeBody):
     prompt: str = Field(min_length=1, max_length=40_000)
+    max_workers: int | None = Field(default=None, ge=1, le=16)
+    a2a_mode: str | None = Field(default=None, pattern="^(sync|sse|push)$")
+    delegate_remote: bool = False
 
 
 class ResumeBody(BaseModel):
@@ -57,7 +60,9 @@ async def run(body: RunBody, request: Request):
     try:
         return await runtime.run(prompt=body.prompt, scope=body.scope(),
                                  llm=lambda prompt, system: gateway_text_llm(request.app, prompt, system),
-                                 source_uri="api://agent/runs", source_author=body.user_id or "api-user")
+                                 source_uri="api://agent/runs", source_author=body.user_id or "api-user",
+                                 max_workers=body.max_workers, a2a_mode=body.a2a_mode,
+                                 delegate_remote=body.delegate_remote)
     except RuntimeError as error:
         raise HTTPException(503, str(error)) from error
 

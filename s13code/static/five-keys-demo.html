@@ -1,0 +1,370 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Five keys are five workers — S13Code</title>
+<style>
+  :root {
+    color-scheme: light dark;
+    --bg: #f6f3ec; --panel: #ffffff; --border: #e1dbcc; --text: #201d16;
+    --muted: #7a7362; --accent: #2563eb; --accent-hover: #1d4ed8;
+    --ok-bg: #eaf5ec; --ok-border: #bfe0c4; --ok-text: #1c6b30;
+    --err: #b91c1c; --trace-bg: #16181d; --trace-text: #d7dae0; --trace-dim: #7d8593;
+    --serif: Georgia, "Iowan Old Style", "Times New Roman", serif;
+    --mono: "SFMono-Regular", Consolas, Menlo, monospace;
+  }
+  @media (prefers-color-scheme: dark) {
+    :root { --bg:#14151a; --panel:#1b1d24; --border:#2c2f38; --text:#e8e9ec;
+             --muted:#9aa1ad; --accent:#4f8cff; --accent-hover:#6ea0ff;
+             --ok-bg:#0f2417; --ok-border:#1e4a2d; --ok-text:#5fcc7c;
+             --trace-bg:#0b0c0f; --trace-text:#cfd3da; --trace-dim:#5e6673; }
+  }
+  * { box-sizing: border-box; }
+  body { margin: 0; padding: 2.5rem 1.25rem; background: var(--bg); color: var(--text);
+         font: 14px/1.55 -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif; }
+  main { max-width: 820px; margin: 0 auto; }
+  .eyebrow { font-family: var(--mono); font-size: .72rem; letter-spacing: .09em;
+             color: var(--muted); text-transform: uppercase; margin: 0 0 .6rem; }
+  h1 { font-family: var(--serif); font-size: 1.7rem; font-weight: 600; margin: 0 0 .5rem; }
+  p.sub { font-family: var(--serif); font-style: italic; color: var(--muted);
+          font-size: 1rem; margin: 0 0 1.5rem; max-width: 62ch; }
+  .panel { background: var(--panel); border: 1px solid var(--border); border-radius: 12px;
+           padding: 1.1rem 1.25rem; margin-bottom: 1.1rem; }
+  .prompt-line { font-family: var(--mono); font-size: .85rem; }
+  .prompt-line .tag { color: var(--muted); text-transform: uppercase; font-size: .72rem;
+                       letter-spacing: .05em; margin-right: .6rem; display: block; margin-bottom: .45rem; }
+  textarea#promptInput { width: 100%; min-height: 3.4rem; resize: vertical; font: inherit;
+    font-family: var(--mono); font-size: .85rem; padding: .5rem .6rem; border-radius: 7px;
+    border: 1px solid var(--border); background: var(--bg); color: var(--text); }
+  .chips { display: flex; gap: .5rem; flex-wrap: wrap; margin-top: .6rem; }
+  .chip { font-family: var(--mono); font-size: .74rem; padding: .3rem .6rem; border-radius: 999px;
+          border: 1px solid var(--border); background: var(--bg); color: var(--muted);
+          cursor: pointer; font-weight: 600; }
+  .chip:hover { color: var(--text); border-color: var(--accent); }
+  .controls { display: flex; align-items: center; gap: 1rem; flex-wrap: wrap; }
+  .slider-wrap { display: flex; align-items: center; gap: .6rem; font-family: var(--mono);
+                 font-size: .78rem; color: var(--muted); }
+  .slider-wrap b { color: var(--text); min-width: 1.2ch; text-align: right; }
+  input[type=range] { width: 120px; accent-color: var(--accent); }
+  button { appearance: none; border: none; border-radius: 7px; padding: .55rem 1rem;
+    font: inherit; font-size: .85rem; font-weight: 600; cursor: pointer;
+    background: var(--accent); color: #fff; }
+  button:hover:not(:disabled) { background: var(--accent-hover); }
+  button:disabled { opacity: .55; cursor: not-allowed; }
+  button.secondary { background: transparent; color: var(--muted); border: 1px solid var(--border); }
+  .status { font-family: var(--mono); font-size: .78rem; color: var(--muted); }
+  .status.err { color: var(--err); }
+  .status.ok { color: var(--ok-text); }
+
+  .workers { display: flex; flex-direction: column; gap: .55rem; }
+  .worker { display: grid; grid-template-columns: 160px 1fr 150px; align-items: center;
+            gap: .9rem; padding: .6rem .2rem; border-bottom: 1px dashed var(--border); }
+  .worker:last-child { border-bottom: none; }
+  .worker .idcol { display: flex; flex-direction: column; gap: .25rem; }
+  .provider-pill { font-family: var(--mono); font-size: .78rem; font-weight: 700;
+                   padding: .1rem .45rem; border-radius: 5px; background: var(--bg);
+                   border: 1px solid var(--border); display: inline-block; width: fit-content; }
+  .provider-pill.pending { color: var(--muted); }
+  .role { font-size: .72rem; color: var(--muted); }
+  .track { height: 6px; border-radius: 4px; background: var(--bg); border: 1px solid var(--border);
+           overflow: hidden; }
+  .track > i { display: block; height: 100%; width: 0%; background: var(--muted);
+               transition: width .5s ease; }
+  .worker.running .track > i { background: var(--accent); width: 55%; animation: pulse 1.1s ease-in-out infinite alternate; }
+  .worker.succeeded .track > i { background: #22a04b; width: 100%; animation: none; }
+  .worker.failed .track > i { background: var(--err); width: 100%; animation: none; }
+  @keyframes pulse { from { opacity: .55; } to { opacity: 1; } }
+  .resultbadge { justify-self: end; font-size: .74rem; padding: .25rem .55rem; border-radius: 6px;
+                 font-family: var(--mono); white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
+                 max-width: 150px; }
+  .resultbadge.pending { color: var(--muted); background: transparent; }
+  .resultbadge.succeeded { background: var(--ok-bg); border: 1px solid var(--ok-border); color: var(--ok-text); }
+  .resultbadge.failed { background: transparent; border: 1px solid var(--err); color: var(--err); }
+
+  pre#trace { margin: 0; white-space: pre-wrap; word-break: break-word; font-family: var(--mono);
+    font-size: .8rem; background: var(--trace-bg); color: var(--trace-text); border-radius: 9px;
+    padding: .9rem 1rem; max-height: 260px; overflow: auto; }
+  pre#trace .dim { color: var(--trace-dim); }
+  pre#trace .go { color: #6fd18c; }
+
+  .result-panel { background: var(--ok-bg); border: 1px solid var(--ok-border); }
+  .result-panel .label { font-size: .72rem; text-transform: uppercase; letter-spacing: .05em;
+                          color: var(--ok-text); font-weight: 700; margin: 0 0 .4rem; }
+  .result-panel .answer { font-size: .88rem; white-space: pre-wrap; }
+
+  .footnote { font-size: .8rem; color: var(--muted); display: flex; align-items: baseline;
+              justify-content: space-between; gap: 1rem; flex-wrap: wrap; }
+  .footnote .badge { font-family: var(--mono); font-size: .74rem; background: var(--panel);
+                      border: 1px solid var(--border); border-radius: 5px; padding: .15rem .5rem;
+                      color: var(--text); white-space: nowrap; }
+  details summary { cursor: pointer; color: var(--muted); font-size: .8rem; margin-top: .25rem; }
+</style>
+</head>
+<body>
+<main>
+  <p class="eyebrow">Session 13 · §8 · workers, not retries</p>
+  <h1>Five keys are five workers</h1>
+  <p class="sub">Provider keys are discovered from <code>.env</code> and
+    registered as <code>gemini_1</code>, <code>gemini_2</code>, ... — one
+    independently metered provider per key. They are infrastructure; this
+    page never receives a credential, only the provider name that already
+    routed the call. Any prompt works below — the graph shown is whatever
+    the live planner actually built for it, not a fixed shape.</p>
+
+  <div class="panel prompt-line">
+    <span class="tag">prompt ›</span>
+    <textarea id="promptInput">Find the populations of London, Berlin, and Paris, and tell me which two are closest in size.</textarea>
+    <div class="chips">
+      <button type="button" class="chip" data-prompt="Find the populations of London, Berlin, and Paris, and tell me which two are closest in size.">Population comparison</button>
+      <button type="button" class="chip" data-prompt="Search for 'Python asyncio best practices', read the top 3 results, and give me a short numbered list of the advice they agree on.">Search &amp; synthesize</button>
+      <button type="button" class="chip" data-prompt="What have I told you so far?">Memory recall</button>
+    </div>
+  </div>
+
+  <div class="panel controls">
+    <div class="slider-wrap">
+      <label for="maxWorkers">max_workers</label>
+      <input type="range" id="maxWorkers" min="1" max="5" value="3">
+      <b id="maxWorkersVal">3</b>
+    </div>
+    <button id="run">Run prompt</button>
+    <button id="reset" class="secondary">Reset</button>
+    <span id="status" class="status"></span>
+  </div>
+
+  <div class="panel workers" id="workers"></div>
+
+  <p class="sub" style="margin: 0 0 .5rem; font-size: .85rem;">Provider selection stayed
+    infrastructure. This page only ever reads provider <em>names</em> out of the run's
+    trace and event journal; budgets, rate state, and cost accounting stayed the
+    gateway's concern.</p>
+
+  <div class="panel">
+    <pre id="trace">(nothing run yet — press "Run prompt")</pre>
+  </div>
+
+  <div class="panel result-panel" id="resultPanel" style="display:none;">
+    <p class="label">Result</p>
+    <div class="answer" id="resultAnswer"></div>
+  </div>
+
+  <div class="panel footnote">
+    <span>Parallelism is not unlimited fan-out. A planner may ask for twenty researchers;
+      the executor admits only as many as the configured system supports.</span>
+    <span class="badge" id="maxWorkersBadge">max_workers = 3</span>
+  </div>
+
+  <details>
+    <summary>Usage notes</summary>
+    <p>
+      This calls the same <code>POST /v1/agent/runs</code> endpoint as the plain Run
+      Console, with an optional <code>max_workers</code> override for this one request.
+      The call is synchronous — the whole graph finishes before the response returns —
+      so the worker cards and trace below are a faithful replay of this run's real
+      <code>events</code> journal, staggered slightly for readability, not a live
+      server-sent stream. Lower <code>max_workers</code> to 1 and re-run to see a
+      later researcher's <code>task_started</code> wait for an earlier one to finish
+      instead of firing immediately.
+    </p>
+    <p>
+      The prompt is free text — the deterministic planner
+      (<code>s13code/runtime.py:_work_intent</code>) picks the graph shape from it, so
+      different prompts produce a different number of cards, not just a different
+      answer. A few patterns it recognizes: <code>index every .txt file under &lt;dir&gt;</code>,
+      <code>index file &lt;path&gt;</code>, <code>read &lt;path&gt;</code>,
+      <code>search for '&lt;query&gt;'</code>, <code>populations of A, B, and C ...</code>,
+      a birthday + reminder request, or it falls back to a memory-recall-only graph.
+    </p>
+  </details>
+</main>
+
+<script>
+  const promptInput = document.getElementById('promptInput');
+  document.querySelectorAll('.chip').forEach(chip => {
+    chip.addEventListener('click', () => { promptInput.value = chip.dataset.prompt; });
+  });
+
+  const runBtn = document.getElementById('run');
+  const resetBtn = document.getElementById('reset');
+  const statusEl = document.getElementById('status');
+  const traceEl = document.getElementById('trace');
+  const workersEl = document.getElementById('workers');
+  const resultPanel = document.getElementById('resultPanel');
+  const resultAnswer = document.getElementById('resultAnswer');
+  const slider = document.getElementById('maxWorkers');
+  const sliderVal = document.getElementById('maxWorkersVal');
+  const footBadge = document.getElementById('maxWorkersBadge');
+
+  function setStatus(text, cls) {
+    statusEl.textContent = text;
+    statusEl.className = 'status' + (cls ? ' ' + cls : '');
+  }
+
+  slider.addEventListener('input', () => {
+    sliderVal.textContent = slider.value;
+    footBadge.textContent = `max_workers = ${slider.value}`;
+  });
+
+  // The graph shape is decided per-prompt by the live planner, so nothing about
+  // node count, order, or role is known until a result comes back — every label
+  // below is read out of that node's own skill/metadata/input, never assumed.
+  const SUBTITLE_KEYS = ['subject', 'query', 'path', 'url', 'suffix'];
+
+  function cardLabel(node) {
+    const role = (node.metadata && node.metadata.agent) || node.skill || 'task';
+    const input = node.input || {};
+    for (const key of SUBTITLE_KEYS) {
+      const value = input[key];
+      if (value) {
+        const text = String(value);
+        return `${role} · ${text.length > 28 ? text.slice(0, 28) + '…' : text}`;
+      }
+    }
+    return role;
+  }
+
+  function nodeOrder(result) {
+    const seen = [];
+    const add = id => { if (id && !seen.includes(id)) seen.push(id); };
+    for (const event of result.events) {
+      if (event.kind === 'task_started') add(event.node_id);
+    }
+    Object.keys(result.graph.nodes).forEach(add); // catch any node never started (e.g. cancelled)
+    return seen;
+  }
+
+  function renderCards(result) {
+    workersEl.innerHTML = '';
+    if (!result) {
+      workersEl.innerHTML = `<p class="role" style="padding:.4rem .2rem;">
+        (run a prompt to see this run's actual graph nodes here — shape and count
+        depend entirely on what the planner builds for it)</p>`;
+      return;
+    }
+    for (const id of nodeOrder(result)) {
+      const node = result.graph.nodes[id];
+      const div = document.createElement('div');
+      div.className = 'worker';
+      div.id = `card-${id}`;
+      div.innerHTML = `
+        <div class="idcol">
+          <span class="provider-pill pending" id="pill-${id}">unrouted</span>
+          <span class="role">${cardLabel(node)}</span>
+        </div>
+        <div class="track"><i></i></div>
+        <div class="resultbadge pending" id="badge-${id}">pending</div>`;
+      workersEl.appendChild(div);
+    }
+  }
+
+  function setCardState(nodeId, state, provider, snippet) {
+    const card = document.getElementById(`card-${nodeId}`);
+    if (!card) return;
+    card.className = 'worker ' + state;
+    const pill = document.getElementById(`pill-${nodeId}`);
+    const badge = document.getElementById(`badge-${nodeId}`);
+    if (provider) { pill.textContent = provider; pill.classList.remove('pending'); }
+    else if (state === 'running') { pill.textContent = 'routing…'; }
+    badge.className = 'resultbadge ' + state;
+    badge.textContent = state === 'succeeded' ? (snippet || 'done')
+                       : state === 'failed' ? 'failed' : state === 'running' ? 'running' : 'pending';
+    badge.title = snippet || '';
+  }
+
+  function traceLine(html) {
+    const atBottom = traceEl.scrollTop + traceEl.clientHeight >= traceEl.scrollHeight - 4;
+    traceEl.innerHTML += (traceEl.dataset.started ? '\n' : '') + html;
+    traceEl.dataset.started = '1';
+    if (atBottom) traceEl.scrollTop = traceEl.scrollHeight;
+  }
+
+  function sleep(ms) { return new Promise(r => setTimeout(r, ms)); }
+
+  async function replay(result) {
+    traceEl.textContent = '';
+    delete traceEl.dataset.started;
+    renderCards(result);
+
+    const agents = (result.trace && result.trace.agents) || {};
+    for (const event of result.events) {
+      const kind = event.kind;
+      if (kind === 'run_started') {
+        traceLine(`<span class="dim">run_started</span>`);
+      } else if (kind === 'task_started') {
+        setCardState(event.node_id, 'running', null, null);
+        traceLine(`task_started: ${event.node_id}`);
+      } else if (kind === 'task_succeeded' || kind === 'task_failed') {
+        const ok = kind === 'task_succeeded';
+        const info = agents[event.node_id] || {};
+        const node = result.graph.nodes[event.node_id] || {};
+        const res = node.result || {};
+        const snippet = ok ? (res.text ? res.text.slice(0, 48) + '…' : 'done') : 'failed';
+        setCardState(event.node_id, ok ? 'succeeded' : 'failed', info.provider, snippet);
+        traceLine(`<span class="${ok ? 'go' : ''}">${kind}: ${event.node_id}</span>` +
+                  (info.provider ? ` <span class="dim">→ ${info.provider}</span>` : ''));
+      } else if (kind === 'graph_patched' && event.payload && event.payload.add && event.payload.add.length) {
+        traceLine(`<span class="dim">graph_patched: add [${event.payload.add.join(', ')}] — ${event.payload.reason || ''}</span>`);
+      }
+      await sleep(90);
+    }
+    if (result.graph.finished) {
+      const terminal = Object.entries(result.graph.nodes)
+        .find(([, node]) => node.skill === 'answer_with_evidence' || node.skill === 'formatter');
+      if (terminal && terminal[1].state === 'succeeded') {
+        traceLine(`<span class="go">task_succeeded: ${terminal[0]} · finish=true</span>`);
+      } else {
+        traceLine(`<span class="dim">graph finished · status=${result.status}</span>`);
+      }
+    }
+  }
+
+  runBtn.addEventListener('click', async () => {
+    const prompt = promptInput.value.trim();
+    if (!prompt) { setStatus('prompt is required', 'err'); return; }
+
+    runBtn.disabled = true; resetBtn.disabled = true;
+    resultPanel.style.display = 'none';
+    renderCards(null);
+    traceEl.textContent = 'running… (one blocking request; the graph replays below once it returns)';
+    setStatus('running…');
+    const startedAt = Date.now();
+
+    const body = {
+      tenant_id: 'demo', project_id: 'five-keys-demo', user_id: 'demo-user',
+      prompt, max_workers: Number(slider.value),
+    };
+
+    try {
+      const res = await fetch('/v1/agent/runs', {
+        method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body),
+      });
+      const result = await res.json();
+      if (!res.ok) {
+        traceEl.textContent = JSON.stringify(result, null, 2);
+        setStatus(`HTTP ${res.status}`, 'err');
+        return;
+      }
+      await replay(result);
+      resultAnswer.textContent = result.answer || '(no answer text returned)';
+      resultPanel.style.display = 'block';
+      setStatus(`done in ${((Date.now() - startedAt) / 1000).toFixed(1)}s — status ${result.status}`, 'ok');
+    } catch (err) {
+      traceEl.textContent = String(err);
+      setStatus('network error — is the S13Code server running on this port?', 'err');
+    } finally {
+      runBtn.disabled = false; resetBtn.disabled = false;
+    }
+  });
+
+  resetBtn.addEventListener('click', () => {
+    renderCards(null);
+    traceEl.textContent = '(nothing run yet — press "Run prompt")';
+    resultPanel.style.display = 'none';
+    setStatus('');
+  });
+
+  renderCards(null);
+</script>
+</body>
+</html>

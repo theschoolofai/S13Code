@@ -14,6 +14,7 @@ from pathlib import Path
 import httpx
 from dotenv import load_dotenv
 from fastapi import FastAPI, HTTPException, Request
+from fastapi.staticfiles import StaticFiles
 
 ROOT = Path(__file__).resolve().parents[1]
 load_dotenv(ROOT / ".env")
@@ -106,6 +107,7 @@ async def lifespan(app: FastAPI):
 app = FastAPI(title="S13Code — Live Graph, Memory, Semantic Chunking and A2A", lifespan=lifespan)
 app.include_router(routes.router)
 app.include_router(a2a_routes.router)
+app.mount("/ui", StaticFiles(directory=ROOT / "s13code" / "static", html=True), name="ui")
 
 
 @app.get("/healthz")
