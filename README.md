@@ -362,7 +362,9 @@ Hermetic — no network, no provider keys, no Ollama models, every database a `t
 every identity synthetic:
 
 ```sh
-git clone -b a2a-federation-boundary https://github.com/amukka/S13Code.git && cd S13Code
+git clone https://github.com/theschoolofai/S13Code.git && cd S13Code
+git fetch origin pull/13/head:a2a-federation-boundary   # omit once merged
+git switch a2a-federation-boundary
 uv sync
 uv run crawl4ai-setup            # one-time Chromium download for fetch_url
 uv run ruff check .
@@ -384,6 +386,13 @@ curl -s http://127.0.0.1:8113/v1/agent/runs -H 'Content-Type: application/json' 
   -d '{"prompt":"Slow remote report: explain in two lines why an agent card is not permission to access local memory.","tenant_id":"course","project_id":"s13","user_id":"student-01","agent_id":"assistant"}'
 curl -s http://127.0.0.1:8113/v1/agent/runs/<run-id>
 ```
+
+Every identity in this section is synthetic: `student-01` and `student-synthetic` for the API
+runs, `rohan-proof` for the benchmark harness's own default, and `tenant-local` / `tenant-remote`
+in the boundary proofs. No `.env`, credential, generated database, unrestricted local path or
+real user memory is committed; the birthday fact quoted in Part 1 is the session's own example
+prompt written under a synthetic user, and the push token and signing secret above are
+placeholders for local-only values.
 
 By default the federation peer is this service's own official gRPC surface, which proves the
 protocol, the durability and the trust boundary but not cross-organisation identity, key
