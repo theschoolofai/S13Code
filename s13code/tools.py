@@ -57,10 +57,34 @@ def sandbox_files(path: str, *, suffix: str = ".md") -> list[Path]:
     return sorted(item for item in candidate.iterdir() if item.is_file() and item.suffix.lower() == suffix.lower())
 
 
+_fault_counts: dict[str, int] = {}
+
+
+def _maybe_inject_fault(url: str) -> None:
+    """Deterministic, opt-in transient-failure injector used only for proofs.
+
+    Unset by default, so it changes nothing about normal operation or any
+    existing test. Set S13_FAULT_INJECT_URL (a substring match) and
+    S13_FAULT_INJECT_COUNT to make the first N fetches of a matching URL
+    raise a genuine httpx transient exception, to prove the retry policy
+    end-to-end without depending on real network flakiness.
+    """
+    target = os.getenv("S13_FAULT_INJECT_URL")
+    if not target or target not in url:
+        return
+    budget = int(os.getenv("S13_FAULT_INJECT_COUNT", "0"))
+    seen = _fault_counts.get(url, 0)
+    if seen >= budget:
+        return
+    _fault_counts[url] = seen + 1
+    raise httpx.ConnectTimeout(f"synthetic fault injected for proof ({seen + 1}/{budget})")
+
+
 async def fetch_url(url: str, *, max_chars: int = 60_000) -> dict:
     parsed = urlparse(url)
     if parsed.scheme not in {"http", "https"}:
         raise ValueError("fetch_url permits only http(s)")
+    _maybe_inject_fault(url)
     async with httpx.AsyncClient(timeout=30, follow_redirects=True,
                                  headers={"User-Agent": "GLC-S13/0.3 educational-agent"}) as client:
         response = await client.get(url)

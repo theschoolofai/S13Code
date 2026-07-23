@@ -14,7 +14,7 @@ from datetime import datetime, timedelta
 from pathlib import Path
 from typing import Any
 
-from s13code.core.live_graph import GraphPatch, GraphStore, LiveGraphExecutor, TaskSpec
+from s13code.core.live_graph import GraphPatch, GraphStore, LiveGraphExecutor, TaskSpec, build_retry_patch
 from s13code.core.memory import MemoryKind, MemoryRecord, MemoryScope, MemoryStore, Principal, SourceRef
 from s13code.core.memory.embeddings import OllamaNomicEmbedder
 from s13code.planner import ConstrainedGraphPatchPlanner
@@ -143,6 +143,11 @@ class S13Runtime:
                         first.append(TaskSpec("remember", "remember_explicit_fact", {"text": prompt}))
                     return GraphPatch(add=tuple(first),
                                       reason=f"first frontier selected for {mode}")
+                if event.kind == "task_failed":
+                    retry_patch = build_retry_patch(
+                        graph, event, max_retries=int(os.getenv("S13_MAX_TRANSIENT_RETRIES", "2")))
+                    if retry_patch is not None:
+                        return retry_patch
                 if event.node_id == "index_file" and event.kind == "task_succeeded":
                     return GraphPatch(add=(TaskSpec("recall", "memory_recall", {"query": prompt}),),
                                       connect=(("index_file", "recall"),),
@@ -190,9 +195,19 @@ class S13Runtime:
                             if node_id.startswith(("fetch_", "search_"))]
                     if work and all(node["state"] in {"succeeded", "failed", "cancelled"} for node in work):
                         if mode in {"fetch", "search_fetch", "parallel_search", "structured_population"} and "distill" not in graph.nodes:
-                            parents = tuple(node_id for node_id in graph.nodes if node_id.startswith("search_"))
+                            # Only a node that actually succeeded can be a
+                            # ready-parent (the store requires every parent
+                            # succeeded before a child becomes ready). A
+                            # superseded original that failed transiently
+                            # must not be connected here, or its successful
+                            # retry sibling can never unblock the distiller.
+                            parents = tuple(node_id for node_id, node in graph.nodes.items()
+                                            if node_id.startswith("search_") and node["state"] == "succeeded")
                             if not parents:
-                                parents = tuple(node_id for node_id in graph.nodes if node_id.startswith("fetch_"))
+                                parents = tuple(node_id for node_id, node in graph.nodes.items()
+                                                if node_id.startswith("fetch_") and node["state"] == "succeeded")
+                            if not parents:
+                                return self.answer_patch(graph, reason="all research attempts failed; explain the failure")
                             return GraphPatch(add=(TaskSpec("distill", "distiller", {"query": prompt}, {"agent": "distiller"}),),
                                               connect=tuple((parent, "distill") for parent in parents),
                                               reason="research evidence landed; specialist synthesis can begin")
