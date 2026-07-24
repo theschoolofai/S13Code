@@ -11,7 +11,7 @@ from a2a.types import a2a_pb2_grpc as pb_grpc
 
 from s13code.core.a2a_adapter.official import A2AGraphBridge, GraphA2ARemote, OfficialA2AServer
 from s13code.core.a2a_adapter.schema import AgentCardError, negotiate_interface, validate_agent_card
-from s13code.core.a2a_adapter.server import A2ADemoServer
+from s13code.core.a2a_adapter.server import A2ADemoServer, TaskState
 from s13code.core.live_graph import GraphPatch, GraphStore, LiveGraphExecutor, TaskSpec
 
 
@@ -166,5 +166,83 @@ async def test_official_subscription_resumes_waiting_graph_and_maps_cancel(tmp_p
         assert cancelled.status.state == p.TASK_STATE_CANCELED
         await dispatch
         assert store.node_state("cancel-run", "remote") == "cancelled"
+    finally:
+        store.close(); await channel.close(); await server.stop(); await core.close()
+
+
+@pytest.mark.asyncio
+async def test_duplicate_dispatch_creates_only_one_remote_task(tmp_path):
+    core = A2ADemoServer(card())
+    server = OfficialA2AServer(core, tmp_path / "dup.sqlite")
+    channel = grpc.aio.insecure_channel(await server.start())
+    bridge = A2AGraphBridge(GraphA2ARemote(pb_grpc.A2AServiceStub(channel)))
+    store = GraphStore(tmp_path / "graph2.sqlite")
+    request = p.SendMessageRequest(message=p.Message(message_id="m", role=p.ROLE_USER, parts=[p.Part(text="slow report")]))
+    try:
+        store.start("dup-run")
+        store.apply_patch("dup-run", GraphPatch(add=(TaskSpec("remote", "a2a_result", {"run_id": "dup-run"}, {}),),
+                                                wait=("remote",)), trigger_event=1)
+        first = asyncio.create_task(bridge.dispatch_waiting(store, "dup-run", "remote", request))
+        for _ in range(30):
+            if ("dup-run", "remote") in bridge.remote_ids: break
+            await asyncio.sleep(.005)
+        assert ("dup-run", "remote") in bridge.remote_ids
+        second = asyncio.create_task(bridge.dispatch_waiting(store, "dup-run", "remote", request))
+        f1, f2 = await asyncio.gather(first, second)
+        assert f1.id == f2.id
+        assert len(core.tasks) == 1
+    finally:
+        store.close(); await channel.close(); await server.stop(); await core.close()
+
+
+@pytest.mark.asyncio
+async def test_restart_node_cancels_in_flight_and_creates_new(tmp_path):
+    core = A2ADemoServer(card())
+    server = OfficialA2AServer(core, tmp_path / "restart.sqlite")
+    channel = grpc.aio.insecure_channel(await server.start())
+    bridge = A2AGraphBridge(GraphA2ARemote(pb_grpc.A2AServiceStub(channel)))
+    store = GraphStore(tmp_path / "graph3.sqlite")
+    request = p.SendMessageRequest(message=p.Message(message_id="m", role=p.ROLE_USER, parts=[p.Part(text="slow report")]))
+    try:
+        store.start("restart-run")
+        store.apply_patch("restart-run", GraphPatch(add=(TaskSpec("remote", "a2a_result", {"run_id": "restart-run"}, {}),),
+                                                    wait=("remote",)), trigger_event=1)
+        first = asyncio.create_task(bridge.dispatch_waiting(store, "restart-run", "remote", request))
+        for _ in range(30):
+            if ("restart-run", "remote") in bridge.remote_ids: break
+            await asyncio.sleep(.005)
+        old_id = bridge.remote_ids[("restart-run", "remote")]
+        assert core.tasks[old_id].state == TaskState.WORKING
+        restarted = await bridge.restart_node(store, "restart-run", "remote", request)
+        new_id = restarted.id
+        assert new_id != old_id
+        assert core.tasks[old_id].state == TaskState.CANCELED
+        assert core.tasks[new_id].state == TaskState.COMPLETED
+        with pytest.raises(asyncio.CancelledError):
+            await first
+    finally:
+        store.close(); await channel.close(); await server.stop(); await core.close()
+
+
+@pytest.mark.asyncio
+async def test_result_skill_returns_in_flight_result(tmp_path):
+    core = A2ADemoServer(card())
+    server = OfficialA2AServer(core, tmp_path / "skill.sqlite")
+    channel = grpc.aio.insecure_channel(await server.start())
+    bridge = A2AGraphBridge(GraphA2ARemote(pb_grpc.A2AServiceStub(channel)))
+    store = GraphStore(tmp_path / "graph4.sqlite")
+    request = p.SendMessageRequest(message=p.Message(message_id="m", role=p.ROLE_USER, parts=[p.Part(text="slow report")]))
+    try:
+        store.start("skill-run")
+        store.apply_patch("skill-run", GraphPatch(add=(TaskSpec("remote", "a2a_result", {"run_id": "skill-run"}, {}),),
+                                                  wait=("remote",)), trigger_event=1)
+        dispatch = asyncio.create_task(bridge.dispatch_waiting(store, "skill-run", "remote", request))
+        for _ in range(30):
+            if ("skill-run", "remote") in bridge.remote_ids: break
+            await asyncio.sleep(.005)
+        skill_task = TaskSpec("remote", "a2a_result", {"run_id": "skill-run"}, {})
+        result = await bridge.result_skill(skill_task)
+        assert result["remote_task_id"] == bridge.remote_ids[("skill-run", "remote")]
+        await dispatch
     finally:
         store.close(); await channel.close(); await server.stop(); await core.close()

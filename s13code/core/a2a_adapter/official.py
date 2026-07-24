@@ -107,20 +107,34 @@ class GraphA2ARemote:
             final=event.task
         return final
     async def cancel(self, task_id: str) -> p.Task: return await self.stub.CancelTask(p.CancelTaskRequest(id=task_id))
+    async def restart(self, request: p.SendMessageRequest, old_task_id: str) -> p.Task:
+        await self.cancel(old_task_id)
+        return await self.start(request)
 
 
 class A2AGraphBridge:
     """Durable graph seam: remote subscriptions resume deliberately waiting nodes."""
     def __init__(self, remote: GraphA2ARemote) -> None:
-        self.remote, self.remote_ids, self.results = remote, {}, {}
+        self.remote = remote
+        self.remote_ids: dict[tuple[str, str], str] = {}
+        self.results: dict[tuple[str, str], p.Task] = {}
+        self._in_flight: dict[tuple[str, str], asyncio.Task[p.Task]] = {}
+        self._lock = asyncio.Lock()
 
     async def dispatch_waiting(self, store, run_id: str, node_id: str, request: p.SendMessageRequest) -> p.Task:
         if store.node_state(run_id, node_id) != NodeState.WAITING:
             raise ValueError(f"graph node {node_id} must be waiting before A2A dispatch")
-        started = await self.remote.start(request)
-        self.remote_ids[(run_id, node_id)] = started.id
-        final = await self.remote.wait(started.id)
-        self.results[(run_id, node_id)] = final
+        key = (run_id, node_id)
+        async with self._lock:
+            existing = self._in_flight.get(key)
+            if existing and not existing.done():
+                return await existing
+            started = await self.remote.start(request)
+            self.remote_ids[key] = started.id
+            wait_task = asyncio.create_task(self.remote.wait(started.id))
+            self._in_flight[key] = wait_task
+        final = await wait_task
+        self.results[key] = final
         event = store.record_external_event(run_id, "a2a_task_completed", node_id,
                                             {"remote_task_id": final.id, "state": final.status.state})
         if store.node_state(run_id, node_id) == NodeState.WAITING:
@@ -129,16 +143,52 @@ class A2AGraphBridge:
         return final
 
     async def result_skill(self, task) -> dict:
-        final = self.results[(task.input["run_id"], task.id)]
+        key = (task.input["run_id"], task.id)
+        final = self.results.get(key)
+        if final is None:
+            in_flight = self._in_flight.get(key)
+            if in_flight is not None:
+                final = await in_flight
+            else:
+                remote_id = self.remote_ids.get(key)
+                if remote_id is None:
+                    raise KeyError(f"no remote task for {key}")
+                final = await self.remote.wait(remote_id)
+                self.results[key] = final
         return {"remote_task_id": final.id, "state": final.status.state,
                 "artifacts": [artifact.artifact_id for artifact in final.artifacts]}
 
     async def cancel_node(self, store, run_id: str, node_id: str) -> p.Task:
-        remote_id = self.remote_ids[(run_id, node_id)]
+        key = (run_id, node_id)
+        remote_id = self.remote_ids.get(key)
+        if remote_id is None:
+            raise KeyError(f"no remote task for {key}")
         final = await self.remote.cancel(remote_id)
         store.record_external_event(run_id, "a2a_task_cancelled", node_id,
                                     {"remote_task_id": remote_id, "state": final.status.state})
         return final
+
+    async def restart_node(self, store, run_id: str, node_id: str, request: p.SendMessageRequest) -> p.Task:
+        key = (run_id, node_id)
+        old_task = self._in_flight.get(key)
+        if old_task and not old_task.done():
+            old_task.cancel()
+            try:
+                await old_task
+            except asyncio.CancelledError:
+                pass
+        old_id = self.remote_ids.get(key)
+        if old_id:
+            try:
+                await self.remote.cancel(old_id)
+            except Exception:
+                pass
+        self.remote_ids.pop(key, None)
+        self.results.pop(key, None)
+        self._in_flight.pop(key, None)
+        store.record_external_event(run_id, "a2a_task_restarted", node_id,
+                                    {"old_remote_task_id": old_id, "reason": "explicit restart"})
+        return await self.dispatch_waiting(store, run_id, node_id, request)
 
 
 class OfficialA2AServer:
