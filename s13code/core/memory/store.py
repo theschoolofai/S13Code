@@ -28,7 +28,7 @@ class MemoryStore:
     """
     def __init__(self, path: str | Path = ":memory:", *, embedder: Embedder | None = None):
         self.path = Path(path) if str(path) != ":memory:" else None
-        self.db = sqlite3.connect(str(path))
+        self.db = sqlite3.connect(str(path), check_same_thread=False)
         self.db.row_factory = sqlite3.Row
         self.embedder = embedder or DeterministicEmbedder()
         self._create_schema()
@@ -331,3 +331,10 @@ class MemoryStore:
 
     def audit_events(self, scope: MemoryScope) -> list[MemoryRecord]:
         return self.recall("write", scope, kinds=[MemoryKind.AUDIT], include_history=True, limit=100)
+
+    def get_active_facts(self, scope: MemoryScope) -> list[MemoryRecord]:
+        where, values = self._scope_where(scope)
+        where += " AND status='current' AND kind='fact' AND (valid_to IS NULL OR valid_to > ?)"
+        values.append(utcnow())
+        rows = self.db.execute(f"SELECT * FROM records WHERE {where}", values).fetchall()
+        return [self._to_record(row) for row in rows]
