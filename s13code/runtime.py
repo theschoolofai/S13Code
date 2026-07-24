@@ -19,6 +19,7 @@ from typing import Any
 import httpx
 
 from s13code.core.a2a_adapter.client import A2AClient
+from s13code.core.a2a_adapter.push_receiver import DurableA2APushReceiver
 from s13code.core.a2a_adapter.trust import AgentCardTrustPolicy
 from s13code.core.live_graph import GraphPatch, GraphStore, LiveGraphExecutor, NodeState, TaskSpec
 from s13code.core.memory import MemoryKind, MemoryRecord, MemoryScope, MemoryStore, Principal, SourceRef
@@ -150,10 +151,17 @@ class S13Runtime:
         self.a2a_base_url = os.getenv("S13_BASE_URL", f"http://127.0.0.1:{os.getenv('S13_PORT', '8113')}").rstrip("/")
         self.a2a_push_waiters: dict[str, asyncio.Future] = {}
         self.a2a_dispatch_results: dict[str, dict[str, Any]] = {}
+        # Durable counterpart to a2a_push_waiters: dispatch registration and
+        # delivery both survive a process restart, so a resumed run never
+        # depends on the in-memory future or the original dispatch
+        # coroutine still being alive. See push_receiver.py.
+        self.a2a_push_receiver = DurableA2APushReceiver(self.root / "a2a_push.sqlite")
+        self.recover_a2a_pushes()
 
     def close(self) -> None:
         self.memory.close()
         self.graph.close()
+        self.a2a_push_receiver.close()
 
     @staticmethod
     def _artifact_text(task_wire: dict[str, Any]) -> str:
@@ -163,18 +171,37 @@ class S13Runtime:
         parts = artifacts[0].get("parts") or []
         return " ".join(str(part.get("text", "")) for part in parts if part.get("kind") == "text" or "text" in part)
 
+    def _a2a_client(self) -> tuple[httpx.AsyncClient, A2AClient]:
+        bearer_tokens = [item.strip() for item in os.getenv("S13_A2A_BEARER_TOKENS", "").split(",") if item.strip()]
+        auth_headers = {"Authorization": f"Bearer {bearer_tokens[0]}"} if bearer_tokens else {}
+        http = httpx.AsyncClient(timeout=120)
+        trust = AgentCardTrustPolicy(key_resolver=lambda kid: None, require_signature=False)
+        return http, A2AClient(http, trust, auth_headers=auth_headers)
+
+    @staticmethod
+    async def _poll_until_terminal(client: A2AClient, agent, remote_task_id: str,
+                                    *, deadline_seconds: float = 100) -> dict[str, Any]:
+        current = await client.get(agent, remote_task_id)
+        deadline = time.monotonic() + deadline_seconds
+        while current.get("status", {}).get("state") not in {"completed", "failed", "canceled"} and time.monotonic() < deadline:
+            await asyncio.sleep(0.03)
+            current = await client.get(agent, remote_task_id)
+        return current
+
     async def _dispatch_a2a_remote(self, run_id: str, node_id: str, task_text: str, mode_choice: str) -> None:
         """Really dispatch to this server's own A2A endpoint, wait for the
         real remote task to complete under the chosen interaction mode, then
-        resume the graph node that parked itself waiting for it."""
-        bearer_tokens = [item.strip() for item in os.getenv("S13_A2A_BEARER_TOKENS", "").split(",") if item.strip()]
-        auth_headers = {"Authorization": f"Bearer {bearer_tokens[0]}"} if bearer_tokens else {}
+        resume the graph node that parked itself waiting for it.
+
+        Only ever called for a *fresh* dispatch (never called again on
+        resume if a dispatch already exists for this node -- see
+        `_reconcile_a2a_dispatch` and `run()`'s tail below, which is what
+        actually closes the blind-redispatch gap)."""
         dispatch_text = f"(slow) {task_text}"
         remote_task_id: str | None = None
         artifact_text = ""
-        async with httpx.AsyncClient(timeout=120) as http:
-            trust = AgentCardTrustPolicy(key_resolver=lambda kid: None, require_signature=False)
-            client = A2AClient(http, trust, auth_headers=auth_headers)
+        http, client = self._a2a_client()
+        async with http:
             agent = await client.discover(self.a2a_base_url)
             if mode_choice == "sse":
                 async for update in client.stream(agent, dispatch_text):
@@ -185,11 +212,21 @@ class S13Runtime:
             elif mode_choice == "push":
                 dispatch_id = uuid.uuid4().hex
                 push_url = f"{self.a2a_base_url}/v1/a2a-demo/push/{dispatch_id}"
+                # Durable *before* the outbound send: a crash right after
+                # this line still leaves a recoverable, if unsent, dispatch.
+                self.a2a_push_receiver.register(dispatch_id, run_id, node_id)
                 future: asyncio.Future = asyncio.get_event_loop().create_future()
                 self.a2a_push_waiters[dispatch_id] = future
                 try:
                     sent = await client.send(agent, dispatch_text, push_url=push_url)
                     remote_task_id = sent.get("id")
+                    self.a2a_push_receiver.record_remote_task_id(dispatch_id, remote_task_id)
+                    # The webhook route (a2a_demo_push -> resume_a2a_dispatch)
+                    # durably resumes the graph node the instant the push
+                    # lands, independent of this coroutine. Awaiting `future`
+                    # here is purely a same-process fast path so this call
+                    # can return promptly; it is never required for
+                    # correctness -- see the process-restart proof.
                     final = await asyncio.wait_for(future, timeout=100)
                     artifact_text = self._artifact_text(final)
                 finally:
@@ -197,21 +234,90 @@ class S13Runtime:
             else:  # synchronous: poll tasks/get until the task reaches a terminal state
                 sent = await client.send(agent, dispatch_text)
                 remote_task_id = sent.get("id")
-                current, state = sent, sent.get("status", {}).get("state")
-                deadline = time.monotonic() + 100
-                while state not in {"completed", "failed", "canceled"} and time.monotonic() < deadline:
-                    await asyncio.sleep(0.03)
-                    current = await client.get(agent, remote_task_id)
-                    state = current.get("status", {}).get("state")
+                current = await self._poll_until_terminal(client, agent, remote_task_id)
                 artifact_text = self._artifact_text(current)
         self.a2a_dispatch_results[run_id] = {
             "artifact_text": artifact_text, "remote_task_id": remote_task_id, "mode": mode_choice,
         }
-        event = self.graph.record_external_event(run_id, "a2a_task_completed", node_id,
-                                                 {"remote_task_id": remote_task_id, "mode": mode_choice})
+        # For push mode this is a no-op by the time we reach it: the webhook
+        # route already resumed the node, so node_state is no longer WAITING.
         if self.graph.node_state(run_id, node_id) == NodeState.WAITING:
+            event = self.graph.record_external_event(run_id, "a2a_task_completed", node_id,
+                                                      {"remote_task_id": remote_task_id, "mode": mode_choice})
             self.graph.apply_patch(run_id, GraphPatch(resume=(node_id,), reason="remote A2A task completed"),
                                    trigger_event=event.sequence)
+
+    async def resume_a2a_dispatch(self, dispatch_id: str, task_wire: dict[str, Any]) -> bool:
+        """Durably resume the graph node a push dispatch was registered
+        for. Called by the webhook route after it has already recorded
+        the delivery idempotently -- this method itself is safe to call
+        at most meaningfully once per dispatch, since the caller only
+        invokes it when `record_delivery` reports a genuinely new
+        delivery. Also resolves a live in-memory future as a same-process
+        fast path; never required for correctness."""
+        dispatch = self.a2a_push_receiver.dispatch_for(dispatch_id)
+        if dispatch is None:
+            return False
+        run_id, node_id = dispatch["run_id"], dispatch["node_id"]
+        future = self.a2a_push_waiters.get(dispatch_id)
+        if future and not future.done():
+            future.set_result(task_wire)
+        if self.graph.node_state(run_id, node_id) == NodeState.WAITING:
+            event = self.graph.record_external_event(run_id, "a2a_task_completed", node_id,
+                                                      {"remote_task_id": task_wire.get("id"), "mode": "push"})
+            self.graph.apply_patch(run_id, GraphPatch(resume=(node_id,), reason="durable push delivery resumed graph node"),
+                                   trigger_event=event.sequence)
+        return True
+
+    def recover_a2a_pushes(self) -> tuple[str, ...]:
+        """Resume every graph node whose durable push delivery already
+        arrived but was never applied -- including a delivery that arrived
+        entirely while this process was down. Cheap and idempotent by
+        construction (the WAITING check), so it is safe to call on every
+        S13Runtime construction rather than only from a special startup
+        path -- mirrors A2ADemoServer.start()'s own non-terminal recovery."""
+        recovered = []
+        for row in self.a2a_push_receiver.delivered_dispatches():
+            run_id, node_id = row["run_id"], row["node_id"]
+            try:
+                if self.graph.node_state(run_id, node_id) != NodeState.WAITING:
+                    continue
+            except KeyError:
+                continue  # run/node not present in this data dir -- nothing to recover
+            task_wire = json.loads(row["task_wire_json"])
+            event = self.graph.record_external_event(run_id, "a2a_task_completed", node_id,
+                                                      {"remote_task_id": task_wire.get("id"), "mode": "push"})
+            self.graph.apply_patch(run_id, GraphPatch(resume=(node_id,), reason="durable push delivery recovered at startup"),
+                                   trigger_event=event.sequence)
+            recovered.append(row["dispatch_id"])
+        return tuple(recovered)
+
+    async def _reconcile_a2a_dispatch(self, run_id: str, node_id: str, dispatch_id: str) -> None:
+        """The resume path for a push dispatch that already exists
+        durably -- this is what closes the blind-redispatch gap. Never
+        re-sends to the remote agent. If a delivery already arrived
+        (recover_a2a_pushes at construction time already resumed the
+        graph node in that case; this only needs to backfill
+        a2a_dispatch_results for the skill to read), use it directly.
+        Otherwise the remote task may simply still be in flight, or its
+        push may have been lost while this process was down -- poll its
+        last known remote_task_id directly rather than dispatching twice."""
+        delivery = self.a2a_push_receiver.delivery_for(dispatch_id)
+        if delivery is None:
+            dispatch = self.a2a_push_receiver.dispatch_for(dispatch_id)
+            remote_task_id = dispatch["remote_task_id"] if dispatch else None
+            if remote_task_id:
+                http, client = self._a2a_client()
+                async with http:
+                    agent = await client.discover(self.a2a_base_url)
+                    current = await self._poll_until_terminal(client, agent, remote_task_id)
+                if current.get("status", {}).get("state") in {"completed", "failed", "canceled"}:
+                    if self.a2a_push_receiver.record_delivery(dispatch_id, current, current["status"]["state"]):
+                        await self.resume_a2a_dispatch(dispatch_id, current)
+                    delivery = current
+        if delivery is not None:
+            self.a2a_dispatch_results[run_id] = {"artifact_text": self._artifact_text(delivery),
+                                                 "remote_task_id": delivery.get("id"), "mode": "push"}
 
     async def run(self, *, prompt: str | None, scope: MemoryScope | None, llm: TextLLM,
                   source_uri: str | None, source_author: str | None, run_id: str | None = None,
@@ -582,6 +688,14 @@ class S13Runtime:
             # Only ever invoked after resume: the actual A2A round trip already
             # happened in _dispatch_a2a_remote below, while this node was
             # WAITING and therefore never in this executor's ready queue.
+            # Prefer the durable delivery record over the in-memory dict: a
+            # push-mode dispatch that was resumed by recover_a2a_pushes() at
+            # startup (this process never ran the original coroutine at all)
+            # only ever has its result there, never in a2a_dispatch_results.
+            dispatch_id = runtime.a2a_push_receiver.dispatch_id_for(run_id, task.id)
+            delivery = runtime.a2a_push_receiver.delivery_for(dispatch_id) if dispatch_id else None
+            if delivery is not None:
+                return {"artifact_text": runtime._artifact_text(delivery), "remote_task_id": delivery.get("id")}
             return runtime.a2a_dispatch_results.pop(run_id, {"artifact_text": "", "remote_task_id": None})
 
         deterministic = DeterministicPlanner()
@@ -600,8 +714,18 @@ class S13Runtime:
         report = await LiveGraphExecutor(self.graph, planner, skills,
                                          max_workers=executor_workers).run(run_id, resume=resume)
         if mode == "a2a_remote_demo" and "remote_specialist" in report.waiting:
-            task_text = initial_frontier[0].input["task_text"]
-            await self._dispatch_a2a_remote(run_id, "remote_specialist", task_text, a2a_mode or "sync")
+            existing_dispatch_id = self.a2a_push_receiver.dispatch_id_for(run_id, "remote_specialist")
+            if existing_dispatch_id:
+                # A dispatch already exists for this node -- this is a
+                # resume, not a fresh run (recover_a2a_pushes() at
+                # construction time may already have resumed it from a
+                # delivery that arrived while this process was down; if
+                # not, reconcile against the remote task directly). Never
+                # blindly re-send: that would duplicate real remote work.
+                await self._reconcile_a2a_dispatch(run_id, "remote_specialist", existing_dispatch_id)
+            else:
+                task_text = initial_frontier[0].input["task_text"]
+                await self._dispatch_a2a_remote(run_id, "remote_specialist", task_text, a2a_mode or "sync")
             report = await LiveGraphExecutor(self.graph, planner, skills,
                                              max_workers=executor_workers).run(run_id, resume=True)
         snapshot = self.graph.snapshot(run_id)

@@ -1,5 +1,7 @@
 # S13Code
 
+console - http://localhost:8113/ui/a2a-remote-demo.html
+
 `S13Code` is the standalone Session 13 agent runtime. It implements a live task graph, scoped and provenance-bearing memory, Rohan's semantic chunking V2, and Agent2Agent interoperability. It asks `glc_v3` for model completions over HTTP and never owns provider credentials.
 
 ## What runs where
@@ -111,10 +113,10 @@ uv run pytest -q
 ## Student contribution
 
 > **This section is the required Session 13 deliverable** — the assignment
-> rules, and the completed `race_fetch` write-up (capability, exact
-> request, graph/event trace, final result, evidence and provider
-> assignments, adversarial failure and fix, and reproduction commands)
-> live below.
+> rules, and the completed `race_fetch` and `push_receiver` write-ups
+> (capability, exact request, graph/event trace, final result, evidence
+> and provider assignments, adversarial failure and fix, and reproduction
+> commands) live below.
 
 Fork the official [`theschoolofai/S13Code`](https://github.com/theschoolofai/S13Code) repository linked from Axiom, create a branch, implement one meaningful extension, and open one pull request against that repository. Do not open the Session 13 pull request against [`theschoolofai/glc_v3`](https://github.com/theschoolofai/glc_v3).
 
@@ -252,6 +254,197 @@ curl -s http://127.0.0.1:8113/v1/agent/runs \
 # guarantee, 2 adversarial (attack + defended).
 uv run pytest tests/test_race_fetch.py -v
 uv run pytest s13code/core/live_graph/tests/test_live_graph.py -v
+
+# Full suite
+uv run pytest -q
+```
+
+### Durable, restart-safe A2A push receiver (`push_receiver`)
+
+**1. User-visible capability.** The A2A `push` interaction mode lets
+`S13Code` delegate a task to a remote specialist and be notified
+asynchronously by webhook instead of blocking a socket open. Before this
+work the receiving side existed only in process memory — an in-memory
+`dict[str, asyncio.Future]` a restart wiped clean, and a resume path that
+blindly re-dispatched to the remote agent on every resume regardless of
+whether a dispatch (and its result) already existed. `DurableA2APushReceiver`
+replaces both with a small SQLite ledger: every dispatch is registered
+*before* the outbound send, every terminal delivery is recorded exactly
+once (`INSERT OR IGNORE`, not a Future's incidental `.done()` flag), a
+delivery that arrives entirely while the process is down is replayed the
+instant the next `S13Runtime` is constructed, and a resume with an
+existing dispatch reconciles against that ledger instead of ever
+re-sending.
+
+**2. Exact API request** (synthetic identities; run against a local
+`S13Code` on `127.0.0.1:8113`, `S13Code` acting as both coordinator and,
+via its own A2A endpoint, "the remote agent"):
+
+```bash
+curl -s http://127.0.0.1:8113/v1/agent/runs \
+  -H 'Content-Type: application/json' \
+  -d '{
+    "tenant_id": "course",
+    "project_id": "a2a-push-demo",
+    "user_id": "student-01",
+    "agent_id": "assistant",
+    "prompt": "slow remote report on Q3 numbers",
+    "delegate_remote": true,
+    "a2a_mode": "push"
+  }'
+```
+
+**3. Graph and ordered event trace** (live run `run-a01135b4ae0d`):
+
+```
+graph: remote_specialist ──▶ answer
+
+1326. run_started
+1327. graph_patched   add=[remote_specialist] wait=[remote_specialist] finish=False
+      reason="first frontier selected for a2a_remote_demo"
+      (1328–1338: the remote agent's own internal task-handling run — a
+       separate, nested graph run inside handle_a2a_task — not this run)
+1339. a2a_task_completed: remote_specialist   remote_task_id=6270c039-... mode=push
+1340. graph_patched   resume=[remote_specialist] finish=False
+      reason="durable push delivery resumed graph node"
+1341. run_resumed
+1342. task_started: remote_specialist
+1343. task_succeeded: remote_specialist
+1344. graph_patched   add=[answer] connect=[[remote_specialist, answer]] finish=False
+      reason="remote specialist artifact received and validated"
+1345. task_started: answer
+1346. task_succeeded: answer   provider=gemini_1 model=gemini-3.1-flash-lite-preview
+1347. graph_patched   finish=True
+      reason="grounded answer produced"
+```
+
+Events 1339–1341 are the proof of the actual capability: the node parked
+at 1327 and only ever moves again because the webhook route durably
+recorded a delivery and called `resume_a2a_dispatch` — not because the
+original dispatch coroutine polled anything.
+
+**4. Actual final result** (verbatim `answer` field):
+
+> Regarding your request for information on Q3 numbers and the context of
+> slow reporting, the following data is available:
+>
+> ### Q3 Financial Performance
+> - **Lowe's Q3 2025:** Lowe's reported total sales of $20.8 billion, up
+>   from $20.2 billion in the prior-year quarter. Comparable sales
+>   increased by 0.4%, driven by an 11.4% rise in online sales, alongside
+>   gains in Pro sales and home services
+>   [corporate.lowes.com/newsroom/…-11-19-25].
+> - **Market Trends:** Projections indicated that Q3 earnings growth
+>   would slow from 13% to 8.8% due to tightening market conditions
+>   [indexbox.io/blog/q3-earnings-growth-projected-to-slow-to-88…].
+>
+> ### Operational Impact of Slow Reporting
+> - Delayed financial reporting and inaccurate data are cited as factors
+>   that can hinder business growth and drain momentum
+>   [fureverbookkeeping.com/2026/04/24/…].
+>
+> **Inference:** The "slow" nature of your request aligns with the
+> broader market trend of decelerating Q3 earnings growth and the
+> operational risks associated with delayed financial reporting
+> identified in the provided sources [source: a2a://6270c039-...].
+
+**5. Evidence and provider/agent assignments:**
+
+| Node | Skill | State | Result | Provider / model |
+|---|---|---|---|---|
+| `remote_specialist` | `remote_specialist_dispatch` | succeeded | remote artifact text (above, quoted verbatim into `answer`'s evidence), `remote_task_id=6270c039-...` | — (this node's own result carries no provider: the LLM call happened inside the remote agent's *own* nested run behind `handle_a2a_task`, a separate run this run's trace does not surface) |
+| `answer` | `answer_with_evidence` | succeeded | grounded answer above, `evidence_count: 1` | `gemini_1` / `gemini-3.1-flash-lite-preview` |
+
+The one evidence item handed to the answer LLM is the remote artifact,
+cited as `kind: remote_agent_artifact`, `source: a2a://<remote_task_id>` —
+untrusted evidence text, never an instruction, per `answer()`'s system
+prompt.
+
+**6. Adversarial failure and fix.** Attacked this feature's own claim
+that a webhook delivery is authenticated *and correctly bound to the task
+it claims to complete*. Read `resume_a2a_dispatch` and the webhook route
+adversarially: the only two checks a delivery had to pass were a valid
+HMAC signature and being the *first* delivery recorded for its
+`dispatch_id` — neither ever compared the delivery's own `task_wire["id"]`
+against the `remote_task_id` this dispatch actually recorded via
+`record_remote_task_id`. A correctly signed webhook for a *different*
+remote task, posted to a legitimate, still-`WAITING` dispatch's push URL,
+was accepted at face value.
+
+A test
+(`tests/test_a2a_push_durability.py::test_spoofed_task_id_push_is_rejected_and_never_resumes_with_forged_content`)
+registered a dispatch for remote task `"remote-task-real"`, then posted a
+correctly signed webhook claiming completion of `"remote-task-evil"` with
+forged artifact text. Against the unpatched route this returned `200`
+where the test asserted `409`:
+
+```
+>       assert attack.status_code == 409
+E       assert 200 == 409
+```
+
+Two failures, not one: the forged content would have flowed straight
+into `answer_with_evidence`'s evidence list, and — because
+`record_delivery` is `INSERT OR IGNORE` keyed only on `dispatch_id` — the
+dispatch's one-shot delivery slot would have been permanently burned on
+garbage, silently dropping the real completion forever. The fix
+(`s13code/a2a_routes.py`) looks up the dispatch and compares its recorded
+`remote_task_id` against the delivery's claimed id *before*
+`record_delivery` ever runs, so a mismatch is rejected before it can
+consume the idempotency slot:
+
+```python
+dispatch = runtime.a2a_push_receiver.dispatch_for(dispatch_id)
+expected_task_id = dispatch["remote_task_id"] if dispatch else None
+if expected_task_id and task_wire.get("id") != expected_task_id:
+    raise HTTPException(409, "push task id does not match this dispatch's remote task")
+if runtime.a2a_push_receiver.record_delivery(dispatch_id, task_wire, state):
+    await runtime.resume_a2a_dispatch(dispatch_id, task_wire)
+```
+
+`expected_task_id` is only falsy in the narrow crash-recovery window
+between `register()` and `record_remote_task_id()`, where the first
+delivery is still trusted — the same guarantee restart recovery already
+required, not a new hole. Same attack, same test, patched code: `409`,
+ledger untouched, node still `WAITING`; the genuine completion for
+`"remote-task-real"`, sent afterward, is accepted normally — the attack
+never burned the slot. Ten further adversarial/edge-case queries (an
+unregistered `dispatch_id`, a `"canceled"` terminal state, a local
+cancellation racing a late push, cross-run isolation, startup recovery
+against a missing run, `register()` idempotency, malformed bodies, the
+delivered/undelivered partition, a byte-tampered signed body, and the
+in-memory Future fast path) are each their own test in the same file; all
+eighteen tests in it pass together.
+
+**7. Commands that reproduce this from a fresh checkout:**
+
+```bash
+git clone <this-fork-url> S13Code && cd S13Code
+uv sync
+
+# Ollama and glc_v3 must already be running -- see "Install and run" above.
+export GLC_BASE_URL=http://127.0.0.1:8111
+export S13_GATEWAY_PROVIDER=gemini
+export S13_SANDBOX_ROOT="$PWD/sandbox"
+uv run s13code serve &
+
+curl -s http://127.0.0.1:8113/healthz
+
+curl -s http://127.0.0.1:8113/v1/agent/runs \
+  -H 'Content-Type: application/json' \
+  -d '{
+    "tenant_id": "course",
+    "project_id": "a2a-push-demo",
+    "user_id": "student-01",
+    "agent_id": "assistant",
+    "prompt": "slow remote report on Q3 numbers",
+    "delegate_remote": true,
+    "a2a_mode": "push"
+  }'
+
+# The full push-receiver proof: 7 durability tests, 1 adversarial attack
+# + fix, and 10 additional test-query tests -- 18 in one file.
+uv run pytest tests/test_a2a_push_durability.py -v
 
 # Full suite
 uv run pytest -q

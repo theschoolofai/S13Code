@@ -7,6 +7,7 @@ memory, policy, or gateway credentials.
 
 from .client import A2AClient, DiscoveredAgent
 from .grpc_binding import A2AGrpcClient, A2AGrpcServer
+from .push_receiver import DurableA2APushReceiver
 from .server import A2ADemoServer, TaskState
 from .trust import AgentCardTrustPolicy, CardTrustError, sign_card
 
@@ -18,6 +19,7 @@ __all__ = [
     "AgentCardTrustPolicy",
     "CardTrustError",
     "DiscoveredAgent",
+    "DurableA2APushReceiver",
     "TaskState",
     "sign_card",
 ]
