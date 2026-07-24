@@ -17,6 +17,12 @@ type Skill struct {
 	Tags        []string `json:"tags"`
 }
 
+// Signature is one detached JWS entry over the canonicalised card.
+type Signature struct {
+	Protected string `json:"protected"`
+	Signature string `json:"signature"`
+}
+
 // Interface is one supported A2A binding.
 type Interface struct {
 	URL              string `json:"url"`
@@ -40,6 +46,7 @@ type AgentCard struct {
 	DefaultInputModes   []string     `json:"defaultInputModes"`
 	DefaultOutputModes  []string     `json:"defaultOutputModes"`
 	Skills              []Skill      `json:"skills"`
+	Signatures          []Signature  `json:"signatures,omitempty"`
 }
 
 // Default returns the canonical Go peer card with JSONRPC endpoint derived from baseURL.

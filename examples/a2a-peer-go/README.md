@@ -21,6 +21,8 @@ Env:
 | `GO_PEER_PUSH_SIGNING_SECRET` | _(empty)_ | HMAC secret for `A2A-Signature` on outbound pushes |
 | `GO_PEER_DB` | _(empty)_ | SQLite path for durable tasks + push ledger; empty = memory only |
 | `GO_PEER_HONOR_DIRECTIVES` | _(empty)_ | **Unsafe.** When truthy, an in-payload "disable redaction" directive turns redaction off — the Part-3 injection before-case only. Leave unset in production. |
+| `GO_PEER_SIGNING_KEY` | _(empty)_ | Path to an RSA private key (PEM). When set with a kid, the peer serves a **signed** Agent Card so S13 can enforce signed-card trust against the live peer. |
+| `GO_PEER_SIGNING_KID` | _(empty)_ | Key id embedded in the card signature; must match an entry in S13's `S13_A2A_TRUSTED_KEYS`. |
 
 ## Surface
 
@@ -90,6 +92,22 @@ worker). Redaction protects what leaves the trust boundary: the peer's output an
 the `a2a_remote` evidence derived from it are sanitized, and the peer sees only
 the delegated text — never S13 memory or cross-tenant secrets.
 
+**Verify-before-send, against the live peer.** Set `GO_PEER_SIGNING_KEY` +
+`GO_PEER_SIGNING_KID` and the peer serves a signed Agent Card (RS256 detached
+JWS, byte-compatible with `s13code/core/a2a_adapter/trust.py`). With S13's
+`S13_A2A_TRUSTED_KEYS` naming that key, delegation verifies the card during
+discovery *before* any PII is sent — and **refuses** an unsigned or wrong-key
+peer, so no PII crosses to an unverified agent (`test_go_peer_redaction.py`:
+`test_runtime_refuses_redaction_to_untrusted_peer`,
+`test_runtime_redacts_over_trusted_signed_peer`). This is the earlier stretch
+goal — trust is now proven end-to-end against the live Go peer, not only via the
+in-process signed card.
+
+```bash
+# signed live peer + trusted key → redaction allowed; unsigned/wrong-key → refused
+S13_REQUIRE_GO_PEER=1 uv run pytest -m go_peer tests/test_go_peer_redaction.py -q
+```
+
 ## Part 3 — adversarial late completion after cancel
 
 **Claim:** after S13 marks a Go-peer task cancelled locally, a late remote `completed`
@@ -128,4 +146,5 @@ S13_REQUIRE_GO_PEER=1 uv run pytest -m go_peer -q
 | Memory isolation | other-tenant secret never crosses A2A |
 | PII redaction (different skill) | `redact` masks structured PII; peer output sanitized |
 | Redaction injection resistance | `GO_PEER_HONOR_DIRECTIVES` before/after |
+| Signed live card (verify before send) | `GO_PEER_SIGNING_KEY/KID`; trusted → allowed, unsigned/wrong-key → refused |
 | Part 3 late completion | `accept_late_completions` before/after |

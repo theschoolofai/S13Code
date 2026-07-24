@@ -25,6 +25,18 @@ func main() {
 	if err := agentCard.Validate(); err != nil {
 		log.Fatalf("agent card invalid: %v", err)
 	}
+	// Sign the served card once its URL is final, so S13 can enforce signed-card
+	// trust (S13_A2A_TRUSTED_KEYS) against the live peer.
+	if keyPath, kid := os.Getenv("GO_PEER_SIGNING_KEY"), os.Getenv("GO_PEER_SIGNING_KID"); keyPath != "" && kid != "" {
+		pemBytes, err := os.ReadFile(keyPath)
+		if err != nil {
+			log.Fatalf("signing key: %v", err)
+		}
+		agentCard, err = card.Sign(agentCard, pemBytes, kid)
+		if err != nil {
+			log.Fatalf("sign card: %v", err)
+		}
+	}
 
 	srv, err := server.New(server.Config{
 		BaseURL:           baseURL,
