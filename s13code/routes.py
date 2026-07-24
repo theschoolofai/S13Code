@@ -4,7 +4,7 @@ from __future__ import annotations
 from fastapi import APIRouter, HTTPException, Request
 from pydantic import BaseModel, Field
 
-from s13code.core.memory import MemoryKind, MemoryScope, Principal
+from s13code.core.memory import MemoryKind, MemoryScope, Principal, PermissionDenied
 
 router = APIRouter(prefix="/v1/agent", tags=["S13 live agent"])
 
@@ -51,6 +51,14 @@ class SearchBody(ScopeBody):
     kinds: list[MemoryKind] | None = None
 
 
+class PromoteBody(ScopeBody):
+    episode_ids: list[str] = Field(min_length=1)
+    text: str = Field(min_length=1, max_length=20_000)
+    reviewer_id: str
+    note: str = ""
+    supersedes_id: str | None = None
+
+
 @router.post("/runs")
 async def run(body: RunBody, request: Request):
     runtime = request.app.state.s13_runtime
@@ -94,6 +102,21 @@ async def memory_search(body: SearchBody, request: Request):
     return {"query": body.query, "hits": [{"id": hit.id, "kind": hit.kind.value,
             "text": hit.text, "sources": [source.uri for source in hit.sources],
             "metadata": hit.metadata} for hit in hits]}
+
+
+@router.post("/playbooks/promote")
+async def promote_playbook(body: PromoteBody, request: Request):
+    runtime = request.app.state.s13_runtime
+    try:
+        record = runtime.memory.promote_to_playbook(
+            episode_ids=body.episode_ids, text=body.text, scope=body.scope(),
+            reviewer=Principal(body.reviewer_id, "reviewer"), note=body.note, supersedes_id=body.supersedes_id,
+        )
+    except PermissionDenied as error:
+        raise HTTPException(403, str(error)) from error
+    except ValueError as error:
+        raise HTTPException(422, str(error)) from error
+    return {"id": record.id, "status": record.status, "sources": [source.uri for source in record.sources]}
 
 
 @router.get("/runs/{run_id}")

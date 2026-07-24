@@ -71,6 +71,8 @@ class MemoryStore:
             raise PermissionDenied("only operator/system may write policy")
         if record.kind is MemoryKind.AUDIT and record.principal.role != "gateway":
             raise PermissionDenied("only gateway may append audit events")
+        if record.kind is MemoryKind.PLAYBOOK and record.principal.role not in {"operator", "system", "reviewer"}:
+            raise PermissionDenied("only a reviewer/operator/system principal may promote a playbook")
 
     def write(self, record: MemoryRecord, *, audit: bool = True) -> MemoryRecord:
         self._write(record, audit=audit)
@@ -102,6 +104,34 @@ class MemoryStore:
         if audit and record.kind is not MemoryKind.AUDIT:
             self._append_audit(record)
         return record
+
+    def promote_to_playbook(self, *, episode_ids: list[str], text: str, scope: MemoryScope,
+                            reviewer: Principal, note: str = "", supersedes_id: str | None = None) -> MemoryRecord:
+        """Promote proven episodes into a durable PLAYBOOK, with provenance.
+
+        The permission gate lives in ``_assert_write_allowed`` (checked on
+        ``principal.role``, which the runtime/gateway constructs — never on
+        caller-supplied metadata an agent could forge); this method's own job
+        is validating the episodes being promoted actually justify the claim.
+
+        ``supersedes_id`` lets a reviewer correct a previously-promoted
+        playbook (e.g. the procedure changed) while preserving history —
+        reuses the same generic supersession machinery ``write()`` already
+        enforces for any kind/scope, not a playbook-specific mechanism.
+        """
+        episodes = [self.get(episode_id) for episode_id in episode_ids]
+        for episode, episode_id in zip(episodes, episode_ids):
+            if episode is None or episode.kind is not MemoryKind.EPISODE or episode.status != "current":
+                raise ValueError(f"{episode_id} is not a current episode")
+            if episode.scope != scope:
+                raise ValueError(f"{episode_id} is outside the promotion's scope")
+        sources = [SourceRef(f"memory://{episode.id}", reviewer.id, excerpt=episode.text[:280]) for episode in episodes]
+        record = MemoryRecord(
+            MemoryKind.PLAYBOOK, scope, text, sources, reviewer,
+            metadata={"reviewed_by": reviewer.id, "reviewed_at": utcnow(), "promoted_from": episode_ids, "note": note},
+            supersedes_id=supersedes_id,
+        )
+        return self.write(record)
 
     def _append_audit(self, record: MemoryRecord) -> None:
         # This is an internal gateway action, not an agent-controlled write.
