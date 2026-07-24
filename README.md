@@ -127,9 +127,8 @@ Do not commit `.env`, credentials, personal memory, generated databases, unrestr
 ## Live Graph Extension: Human Approval & Transient Retry Policy
 
 ### 1. User-Visible Capability
-This extension adds Human-in-the-Loop (HITL) approval wait states and transient vs. permanent error retry policies to the `S13Code` live task graph:
-- **Human Approval Wait State**: High-stakes tasks park in `WAITING` state without consuming worker threads. External approval (`human_approval_granted`) resumes the task, while rejection (`human_approval_denied`) cancels the task and its downstream speculative branches.
-- **Transient vs. Permanent Retry Policy**: Automatically classifies errors (e.g. `RateLimitError` vs `PermissionError`) and schedules retries up to a configured budget for transient failures. Permanent failures cancel dependent nodes immediately.
+This extension adds Human-in-the-Loop (HITL) approval wait states and transient vs. permanent error retry policies to the `S13Code` live task graph. High-stakes tasks park in `WAITING` state without consuming worker threads until external approval (`human_approval_granted`) resumes the task, or rejection (`human_approval_denied`) cancels the task and its downstream speculative branches. Additionally, a configurable `RetryPolicy` automatically classifies errors (e.g., `RateLimitError` vs `PermissionError`) to schedule retries for transient failures up to a specified budget while immediately halting permanent failures.
+
 
 ### 2. Exact API Request / Test Invocation
 ```python
