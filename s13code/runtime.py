@@ -219,8 +219,11 @@ class S13Runtime:
             # Ask the store for a wider candidate pool, then diversify corpus
             # evidence by source. Otherwise two highly similar DPO chunks can
             # crowd the CoT and LoRA papers out of a cross-paper question.
+            raw_min_score = os.getenv("S13_RECALL_MIN_SCORE", "").strip()
+            min_score = float(raw_min_score) if raw_min_score else None
             hits = runtime.memory.recall(task.input["query"], scope, limit=24 if corpus_query else 8,
-                                         kinds=kinds)
+                                         kinds=kinds, min_score=min_score)
+            dropped = runtime.memory.last_retrieval_stats.get("below_min_score", 0)
             # Never let this very request (or the gateway's audit trail) pose
             # as evidence for its own answer.  Older episodes remain usable.
             hits = [hit for hit in hits if hit.id != inbound_id and hit.metadata.get("run_id") != run_id]
@@ -241,8 +244,13 @@ class S13Runtime:
                 # the apparent source of the user's own birthday/preference.
                 hits = sorted(hits, key=lambda hit: 0 if hit.kind is MemoryKind.FACT else
                               (1 if hit.kind is not MemoryKind.EPISODE else 2))[:5]
-            return {"hits": [{"id": hit.id, "kind": hit.kind.value, "text": hit.text,
-                               "sources": [source.uri for source in hit.sources]} for hit in hits]}
+            result: dict[str, Any] = {"hits": [{"id": hit.id, "kind": hit.kind.value, "text": hit.text,
+                                                "score": hit.metadata.get("recall_score"),
+                                                "sources": [source.uri for source in hit.sources]} for hit in hits]}
+            if min_score is not None:
+                result["min_score"] = min_score
+                result["dropped_below_min_score"] = dropped
+            return result
 
         async def answer(_: TaskSpec) -> dict[str, Any]:
             snapshot = runtime.graph.snapshot(run_id)
@@ -288,6 +296,16 @@ class S13Runtime:
                 f"- [kind: {item.get('kind', 'memory')}] {item['text']} [source: {', '.join(item['sources'])}]"
                 for item in evidence
             ) or "(No authorized durable memory matched this request.)"
+            # An empty result behind an active relevance gate is a verified
+            # negative, not a gap to fill: without this note the worker
+            # answers corpus questions from parametric knowledge and the run
+            # records a fabricated grounding.
+            if recall_result.get("min_score") is not None and not recall_result.get("hits"):
+                evidence_text += (
+                    f"\n(Relevance gate: all {recall_result.get('dropped_below_min_score', 0)} stored candidates "
+                    "scored below the relevance floor. Memory verifiably contains nothing relevant to this request. "
+                    "State that plainly. Do not answer about the requested source or topic from your own general "
+                    "knowledge.)")
             has_user_fact = any(item.get("kind") == "fact" for item in evidence)
             attribution_rule = (
                 "A kind=fact user statement exists; 'you told me' may refer only to that fact. "

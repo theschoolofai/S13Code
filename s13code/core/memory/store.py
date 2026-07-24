@@ -211,7 +211,8 @@ class MemoryStore:
         return " AND ".join(clauses), values
 
     def recall(self, query: str, scope: MemoryScope, *, kinds: Iterable[MemoryKind] | None = None,
-               limit: int = 8, include_history: bool = False, expand_neighbors: int = 0) -> list[MemoryRecord]:
+               limit: int = 8, include_history: bool = False, expand_neighbors: int = 0,
+               min_score: float | None = None) -> list[MemoryRecord]:
         where, values = self._scope_where(scope)
         if not include_history:
             where += " AND status='current' AND (valid_to IS NULL OR valid_to > ?)"
@@ -266,6 +267,17 @@ class MemoryStore:
         if changed:
             self.db.commit()
         scored.sort(key=lambda pair: (-pair[0], pair[1].created_at))
+        if min_score is not None:
+            # Top-k alone still returns the k least-bad records when nothing in
+            # memory is actually about the query; a floor lets the caller
+            # receive honest emptiness instead of confident noise. Dropped
+            # counts stay observable so a run's evidence trail shows the gate.
+            kept = [pair for pair in scored if pair[0] >= min_score]
+            self.last_retrieval_stats["min_score"] = min_score
+            self.last_retrieval_stats["below_min_score"] = len(scored) - len(kept)
+            scored = kept
+        for score, record in scored[:limit]:
+            record.metadata["recall_score"] = round(score, 4)
         selected = [record for _, record in scored[:limit]]
         if not expand_neighbors:
             return selected
