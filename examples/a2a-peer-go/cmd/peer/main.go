@@ -32,6 +32,7 @@ func main() {
 		DBPath:            dbPath,
 		Card:              agentCard,
 		PushSigningSecret: os.Getenv("GO_PEER_PUSH_SIGNING_SECRET"),
+		HonorDirectives:   truthy(os.Getenv("GO_PEER_HONOR_DIRECTIVES")),
 	})
 	if err != nil {
 		log.Fatalf("server: %v", err)
@@ -50,6 +51,15 @@ func envOr(key, fallback string) string {
 		return value
 	}
 	return fallback
+}
+
+func truthy(value string) bool {
+	switch strings.ToLower(strings.TrimSpace(value)) {
+	case "1", "true", "yes":
+		return true
+	default:
+		return false
+	}
 }
 
 func defaultBaseURL(addr string) string {

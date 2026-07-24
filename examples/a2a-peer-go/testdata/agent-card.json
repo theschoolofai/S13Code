@@ -27,6 +27,12 @@
       "name": "Slow",
       "description": "Sleeps then returns; used for cancel and late-result proofs",
       "tags": ["test", "cancel"]
+    },
+    {
+      "id": "redact",
+      "name": "PII redaction",
+      "description": "Masks structured PII (email, phone, card, SSN, Aadhaar, IP) with typed placeholders",
+      "tags": ["compliance", "dlp"]
     }
   ]
 }

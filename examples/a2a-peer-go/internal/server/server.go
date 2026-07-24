@@ -28,6 +28,10 @@ type Config struct {
 	PushAttempts      int
 	PushBackoff       time.Duration
 	HTTPClient        *http.Client
+	// HonorDirectives, when true, lets a "disable redaction" directive inside the
+	// payload turn redaction off — the Part-3 injection before-case. Production
+	// leaves it false so payloads are always treated as data.
+	HonorDirectives bool
 }
 
 // Server is the HTTP handler for the Go peer.
@@ -202,6 +206,9 @@ func (s *Server) send(params json.RawMessage) map[string]any {
 	}
 
 	result := tasks.EchoResult(text)
+	if body, ok := tasks.RedactDirective(text); ok {
+		result = tasks.RedactWithPolicy(body, s.cfg.HonorDirectives).RedactedText
+	}
 	if completed, ok := s.store.CompleteIfActive(task.ID, result); ok {
 		s.pushTask(completed.ID)
 		return completed.Wire()

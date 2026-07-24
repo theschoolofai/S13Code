@@ -80,6 +80,12 @@ def _work_intent(prompt: str) -> tuple[str, list[TaskSpec]]:
     go_delegate = re.match(r"^\s*delegate\s+to\s+go\s+peer\s*:", prompt, re.IGNORECASE)
     if go_delegate:
         return "go_a2a", [TaskSpec("go_peer", "go_a2a_delegate", {"text": delegate_text(prompt)})]
+    redact = re.match(r"^\s*redact(?:\s+pii)?(?:\s+from)?\s*:\s*(.*)$", prompt, re.IGNORECASE | re.DOTALL)
+    if redact:
+        # Route to the Go peer's redact skill via its in-band "redact:" directive;
+        # only the text crosses the boundary, never memory or scope.
+        body = redact.group(1).strip()
+        return "pii_redact", [TaskSpec("redactor", "go_a2a_delegate", {"text": f"redact: {body}"})]
     return "memory", [TaskSpec("recall", "memory_recall", {"query": prompt})]
 
 
@@ -208,6 +214,8 @@ class S13Runtime:
                     return self.answer_patch(graph, reason="structured population fields validated")
                 if mode == "go_a2a" and event.node_id == "go_peer":
                     return self.answer_patch(graph, reason="Go A2A peer reached a terminal outcome")
+                if mode == "pii_redact" and event.node_id == "redactor":
+                    return self.answer_patch(graph, reason="redactor returned sanitized text")
                 if event.kind == "task_failed" and event.node_id != "answer":
                     work = [node for node_id, node in graph.nodes.items() if node_id != "answer"]
                     if work and all(node["state"] in {"succeeded", "failed", "cancelled"} for node in work):

@@ -76,6 +76,12 @@ func Default(baseURL string) (AgentCard, error) {
 				Description: "Sleeps then returns; used for cancel and late-result proofs",
 				Tags:        []string{"test", "cancel"},
 			},
+			{
+				ID:          "redact",
+				Name:        "PII redaction",
+				Description: "Masks structured PII (email, phone, card, SSN, Aadhaar, IP) with typed placeholders",
+				Tags:        []string{"compliance", "dlp"},
+			},
 		},
 	}, nil
 }
