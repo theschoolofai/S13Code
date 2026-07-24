@@ -14,13 +14,47 @@ from datetime import datetime, timedelta
 from pathlib import Path
 from typing import Any
 
-from s13code.core.live_graph import GraphPatch, GraphStore, LiveGraphExecutor, TaskSpec
+from s13code.core.live_graph import (
+    QUORUM_K,
+    SPECULATION_GROUP,
+    GraphPatch,
+    GraphSnapshot,
+    GraphStore,
+    LiveGraphExecutor,
+    TaskSpec,
+    evaluate_quorum,
+)
 from s13code.core.memory import MemoryKind, MemoryRecord, MemoryScope, MemoryStore, Principal, SourceRef
 from s13code.core.memory.embeddings import OllamaNomicEmbedder
 from s13code.planner import ConstrainedGraphPatchPlanner
 from s13code.tools import fetch_url, sandbox_files, sandbox_path, web_search
 
 TextLLM = Callable[[str, str], Awaitable[dict[str, Any]]]
+_ANCESTOR_EVIDENCE = "ancestors"
+
+
+def _scoped_result_nodes(graph: GraphSnapshot, task: TaskSpec) -> dict[str, dict[str, Any]]:
+    """Return the nodes whose results a worker is authorized to consume.
+
+    Existing runtime modes retain their historical all-results behavior. Tasks that
+    opt into ancestor evidence receive only results explicitly connected through the
+    graph, including transitive parents but never unrelated completed siblings.
+    """
+    if task.metadata.get("evidence_scope") != _ANCESTOR_EVIDENCE:
+        return graph.nodes
+
+    parents_by_child: dict[str, list[str]] = {}
+    for parent, child in graph.edges:
+        parents_by_child.setdefault(child, []).append(parent)
+    allowed: set[str] = set()
+    pending = list(parents_by_child.get(task.id, ()))
+    while pending:
+        node_id = pending.pop()
+        if node_id in allowed:
+            continue
+        allowed.add(node_id)
+        pending.extend(parents_by_child.get(node_id, ()))
+    return {node_id: graph.nodes[node_id] for node_id in sorted(allowed)}
 
 
 def _work_intent(prompt: str) -> tuple[str, list[TaskSpec]]:
@@ -31,6 +65,23 @@ def _work_intent(prompt: str) -> tuple[str, list[TaskSpec]]:
     network tools outside this registry.
     """
     lower = prompt.lower()
+    triple_check = re.search(r"\btriple[- ]check\s+(.+?)(?:[.!?]|$)", prompt, re.IGNORECASE)
+    if triple_check:
+        objective = triple_check.group(1).strip()
+        metadata = {
+            "agent": "researcher",
+            SPECULATION_GROUP: "triple_check",
+            QUORUM_K: 2,
+        }
+        return "speculative_quorum", [
+            TaskSpec(
+                f"spec_{index}",
+                "researcher",
+                {"query": objective, "max_results": 3},
+                metadata,
+            )
+            for index in range(1, 4)
+        ]
     index_directory = re.search(
         r"\bindex every\s+(\.[a-z0-9]+)\s+file\s+under\s+[`'\"]?([^\s`'\",]+)",
         prompt, re.IGNORECASE,
@@ -128,13 +179,27 @@ class S13Runtime:
 
         class DeterministicPlanner:
             @staticmethod
-            def answer_patch(graph, *, reason: str) -> GraphPatch:
+            def answer_patch(
+                graph,
+                *,
+                reason: str,
+                parents: tuple[str, ...] | None = None,
+                lineage_scoped: bool = False,
+                failure_message: str | None = None,
+                cancel: tuple[str, ...] = (),
+            ) -> GraphPatch:
                 if "answer" in graph.nodes:
                     return GraphPatch()
-                parents = tuple(node_id for node_id, node in graph.nodes.items()
-                                if node_id != "answer" and node["state"] == "succeeded")
-                return GraphPatch(add=(TaskSpec("answer", "answer_with_evidence", {"query": prompt}),),
-                                  connect=tuple((parent, "answer") for parent in parents), reason=reason)
+                if parents is None:
+                    parents = tuple(node_id for node_id, node in graph.nodes.items()
+                                    if node_id != "answer" and node["state"] == "succeeded")
+                task_input = {"query": prompt}
+                if failure_message:
+                    task_input["failure_message"] = failure_message
+                metadata = {"evidence_scope": _ANCESTOR_EVIDENCE} if lineage_scoped else {}
+                return GraphPatch(add=(TaskSpec("answer", "answer_with_evidence", task_input, metadata),),
+                                  connect=tuple((parent, "answer") for parent in parents), cancel=cancel,
+                                  reason=reason)
 
             async def plan(self, graph, event):
                 if event.kind == "run_started":
@@ -143,6 +208,33 @@ class S13Runtime:
                         first.append(TaskSpec("remember", "remember_explicit_fact", {"text": prompt}))
                     return GraphPatch(add=tuple(first),
                                       reason=f"first frontier selected for {mode}")
+                if mode == "speculative_quorum" and event.node_id and event.node_id.startswith("spec_"):
+                    decision = evaluate_quorum(graph, "triple_check")
+                    if decision.satisfied and "distill" not in graph.nodes:
+                        return GraphPatch(
+                            add=(TaskSpec(
+                                "distill",
+                                "distiller",
+                                {"query": prompt},
+                                {"agent": "distiller", "evidence_scope": _ANCESTOR_EVIDENCE},
+                            ),),
+                            connect=tuple((winner, "distill") for winner in decision.winners),
+                            cancel=decision.losers,
+                            reason="completion quorum reached; cancel redundant speculative work",
+                        )
+                    if decision.exhausted:
+                        return self.answer_patch(
+                            graph,
+                            reason="speculative work exhausted before the completion quorum",
+                            parents=(),
+                            lineage_scoped=True,
+                            cancel=decision.losers,
+                            failure_message=(
+                                "I could not complete the triple-check because fewer than two of the three "
+                                "speculative researchers succeeded."
+                            ),
+                        )
+                    return GraphPatch()
                 if event.node_id == "index_file" and event.kind == "task_succeeded":
                     return GraphPatch(add=(TaskSpec("recall", "memory_recall", {"query": prompt}),),
                                       connect=(("index_file", "recall"),),
@@ -183,6 +275,24 @@ class S13Runtime:
                                           connect=(("recall", "distill"),),
                                           reason="retrieved paper evidence is ready for extraction")
                     return self.answer_patch(graph, reason="authorized retrieval completed")
+                if mode == "speculative_quorum" and event.node_id == "distill":
+                    if event.kind == "task_succeeded":
+                        return self.answer_patch(
+                            graph,
+                            reason="lineage-scoped quorum synthesis completed",
+                            parents=("distill",),
+                            lineage_scoped=True,
+                        )
+                    return self.answer_patch(
+                        graph,
+                        reason="quorum synthesis failed",
+                        parents=(),
+                        lineage_scoped=True,
+                        failure_message=(
+                            "I could not complete the triple-check because synthesis of the two successful "
+                            "research results failed."
+                        ),
+                    )
                 if event.node_id == "distill" and mode != "structured_population":
                     return self.answer_patch(graph, reason="specialist synthesis completed")
                 if event.node_id and event.node_id.startswith(("fetch_", "search_")):
@@ -244,15 +354,26 @@ class S13Runtime:
             return {"hits": [{"id": hit.id, "kind": hit.kind.value, "text": hit.text,
                                "sources": [source.uri for source in hit.sources]} for hit in hits]}
 
-        async def answer(_: TaskSpec) -> dict[str, Any]:
+        async def answer(task: TaskSpec) -> dict[str, Any]:
+            failure_message = task.input.get("failure_message")
+            if failure_message:
+                text = str(failure_message)
+                runtime.memory.write(MemoryRecord(
+                    MemoryKind.EPISODE, scope, text,
+                    [SourceRef(f"run://{run_id}/answer", "gateway", excerpt=text)],
+                    Principal("gateway", "gateway"), metadata={"run_id": run_id, "provider": None},
+                ))
+                return {"answer": text, "provider": None, "model": None, "evidence_count": 0}
+
             snapshot = runtime.graph.snapshot(run_id)
+            scoped_nodes = _scoped_result_nodes(snapshot, task)
             evidence: list[dict[str, Any]] = []
-            recall_result = snapshot.nodes.get("recall", {}).get("result") or {}
+            recall_result = scoped_nodes.get("recall", {}).get("result") or {}
             evidence.extend(recall_result.get("hits", []))
-            remembered = snapshot.nodes.get("remember", {}).get("result", {}).get("fact")
+            remembered = scoped_nodes.get("remember", {}).get("result", {}).get("fact")
             if remembered:
                 evidence = [remembered, *evidence]
-            for node_id, node in snapshot.nodes.items():
+            for node_id, node in scoped_nodes.items():
                 result = node.get("result") or {}
                 if node["skill"] == "fetch_url" and result.get("text"):
                     evidence.append({"text": result["text"][:12_000], "sources": [result["url"]], "kind": "web_page"})
@@ -372,7 +493,8 @@ class S13Runtime:
         async def run_role(task: TaskSpec) -> dict[str, Any]:
             """Role workers receive data only; tool authority remains the registry."""
             snapshot = runtime.graph.snapshot(run_id)
-            upstream = {node_id: node.get("result") for node_id, node in snapshot.nodes.items()
+            scoped_nodes = _scoped_result_nodes(snapshot, task)
+            upstream = {node_id: node.get("result") for node_id, node in scoped_nodes.items()
                         if node.get("result") and node_id != task.id}
             role_rule = ("Validate that every compared city uses the same geographic definition and comparable year, "
                          "and that each growth rate is explicitly present. Reject a fastest-growing conclusion when "
