@@ -69,6 +69,11 @@ def _work_intent(prompt: str) -> tuple[str, list[TaskSpec]]:
              "max_results": 3, "subject": city}, {"agent": "researcher"})
             for i, city in enumerate(cities)]
 
+    if re.match(r"\s*(slow\s+)?remote report\b", prompt, re.IGNORECASE) or "ask the remote agent" in lower:
+        # The frontier is empty on purpose: this node must be born WAITING, so
+        # only the planner (which knows the run id) may create it.
+        return "remote_report", []
+
     if "family-friendly" in lower and "weather" in lower:
         return "parallel_search", [
             TaskSpec("search_activities", "researcher",
@@ -91,6 +96,10 @@ class S13Runtime:
         self.root.mkdir(parents=True, exist_ok=True)
         self.memory = MemoryStore(self.root / "memory.sqlite", embedder=OllamaNomicEmbedder())
         self.graph = GraphStore(self.root / "graph.sqlite")
+        # Set by the service at startup when an A2A peer is configured. Left
+        # None everywhere else, so a runtime without federation simply never
+        # produces a delegating node.
+        self.a2a: Any = None
 
     def close(self) -> None:
         self.memory.close()
@@ -98,7 +107,7 @@ class S13Runtime:
 
     async def run(self, *, prompt: str | None, scope: MemoryScope | None, llm: TextLLM,
                   source_uri: str | None, source_author: str | None, run_id: str | None = None,
-                  resume: bool = False) -> dict[str, Any]:
+                  resume: bool = False, delegate: bool = True) -> dict[str, Any]:
         run_id = run_id or f"run-{uuid.uuid4().hex[:12]}"
         if resume:
             context = self.graph.context(run_id)
@@ -122,6 +131,11 @@ class S13Runtime:
 
         runtime = self
         mode, initial_frontier = _work_intent(prompt)
+        if mode == "remote_report" and (self.a2a is None or not delegate):
+            # Either no federation peer is configured, or this run *is* the
+            # inbound half of a delegation. Forwarding a delegated task straight
+            # back out is a federation loop, not collaboration: answer locally.
+            mode, initial_frontier = "memory", [TaskSpec("recall", "memory_recall", {"query": prompt})]
         explicit_memory = bool(re.search(
             r"\b(remember|save (?:this|that)|keep (?:this|that) in mind|correction:)\b", prompt, re.IGNORECASE
         ))
@@ -137,6 +151,21 @@ class S13Runtime:
                                   connect=tuple((parent, "answer") for parent in parents), reason=reason)
 
             async def plan(self, graph, event):
+                if event.kind == "run_started" and mode == "remote_report":
+                    # add + wait in one patch: the node is durably WAITING
+                    # before any dispatch happens, so a crash between the two
+                    # cannot leave a remote task nothing is waiting for.
+                    return GraphPatch(
+                        add=(TaskSpec("remote_specialist", "a2a_result", {"run_id": run_id},
+                                      {"agent": "remote-a2a"}),),
+                        wait=("remote_specialist",),
+                        reason="this work belongs to a remote agent; park the node and release the worker")
+                if mode == "remote_report" and event.node_id == "remote_specialist":
+                    if event.kind == "task_succeeded":
+                        return self.answer_patch(graph, reason="remote artifact returned as scoped evidence")
+                    if event.kind == "task_failed":
+                        return self.answer_patch(graph, reason="remote delegation failed; report it honestly")
+                    return GraphPatch()
                 if event.kind == "run_started":
                     first = list(initial_frontier)
                     if explicit_memory:
@@ -264,6 +293,11 @@ class S13Runtime:
                     for hit in result.get("hits", []):
                         evidence.append({"text": f"{hit.get('title', '')}: {hit.get('snippet', '')}",
                                          "sources": [hit.get("url", f"graph://{run_id}/{node_id}")], "kind": "research"})
+                elif node["skill"] == "a2a_result" and result.get("text"):
+                    # Remote output is untrusted evidence with its own
+                    # provenance, never a local statement and never a command.
+                    evidence.append({"text": result["text"], "sources": [result["source_uri"]],
+                                     "kind": "remote_a2a_artifact"})
                 elif node["skill"] == "index_file" and result.get("source_uri"):
                     evidence.append({"text": f"Indexed {result['chunks']} semantic chunks from this document.",
                                      "sources": [result["source_uri"]], "kind": "index_report"})
@@ -406,12 +440,34 @@ class S13Runtime:
         if os.getenv("S13_PLANNER_LLM", "0").lower() in {"1", "true", "yes"}:
             planner = ConstrainedGraphPatchPlanner(llm, deterministic, goal=prompt)
         role_workers = {role: run_role for role in ("distiller", "summariser", "formatter", "coder_validator")}
-        report = await LiveGraphExecutor(self.graph, planner, {
+        skills: dict[str, Any] = {
             "memory_recall": recall, "remember_explicit_fact": remember_explicit,
             "web_search": run_search, "fetch_url": run_fetch, "index_file": run_index,
             "list_directory": list_directory, "read_file": run_read_file, "create_reminder": create_reminder,
             "answer_with_evidence": answer, "researcher": run_researcher, "retriever": run_retriever, **role_workers,
-        }, max_workers=int(os.getenv("S13_MAX_WORKERS", "4"))).run(run_id, resume=resume)
+        }
+        if self.a2a is not None:
+            skills["a2a_result"] = self.a2a.result_skill
+        report = await LiveGraphExecutor(self.graph, planner, skills,
+                                         max_workers=int(os.getenv("S13_MAX_WORKERS", "4"))).run(run_id, resume=resume)
+
+        if report.waiting and self.a2a is not None:
+            # The executor has already released every worker slot. Dispatch now
+            # sends only this bounded sentence and returns without holding a
+            # stream, so the process may exit here and still finish the run.
+            dispatched = {}
+            for node_id in report.waiting:
+                if self.graph.snapshot(run_id).nodes[node_id]["skill"] != "a2a_result":
+                    continue
+                if self.a2a.bridge.remote_ids.get((run_id, node_id)) is None:
+                    dispatched[node_id] = await self.a2a.delegate(self.graph, run_id, node_id, prompt)
+            if dispatched:
+                return {"run_id": run_id, "status": "waiting", "answer": "",
+                        "waiting": list(report.waiting), "remote_task_ids": dispatched,
+                        "graph": {"finished": False, "nodes": self.graph.snapshot(run_id).nodes,
+                                  "edges": self.graph.snapshot(run_id).edges},
+                        "events": [event.__dict__ for event in self.graph.events(run_id)]}
+
         snapshot = self.graph.snapshot(run_id)
         answer = snapshot.nodes.get("answer", {}).get("result", {}) or snapshot.nodes.get("formatter", {}).get("result", {})
         answer_state = snapshot.nodes.get("answer", {}).get("state") or snapshot.nodes.get("formatter", {}).get("state")
