@@ -124,6 +124,86 @@ Add one subsection to this README in the same pull request. It must contain:
 
 Do not commit `.env`, credentials, personal memory, generated databases, unrestricted local paths, benchmark output containing private data, or provider responses containing secrets. Use synthetic identities in every proof.
 
+## Extension: transient vs permanent retry on the live graph
+
+The planner can now re-arm the **same** failed task id when the outcome is classified as `transient` and `metadata.attempts < metadata.max_attempts`. Permanent failures cannot be retried; speculative siblings are cancelled so a late result cannot re-enter the journal. Unclassified exceptions default to permanent.
+
+### Exact prompt / API request
+
+```bash
+curl -s http://127.0.0.1:8113/v1/agent/runs \
+  -H 'Content-Type: application/json' \
+  -d '{
+    "tenant_id": "course",
+    "project_id": "vendor-retry",
+    "user_id": "student-01",
+    "agent_id": "assistant",
+    "prompt": "Get a vendor quote for SKU-FRAME-13; hold inventory speculatively while quoting. If the network blips, retry the same quote task."
+  }'
+```
+
+The deterministic proof (no live vendor network) uses the same prompt through `tests/test_vendor_quote_retry.py` and `s13code/core/live_graph/tests/test_retry_policy.py`.
+
+### Graph and ordered event trace
+
+First frontier: `quote` (`vendor_quote`, `max_attempts=3`) + speculative `hold_inventory`. `recommend` does **not** exist until `quote` succeeds.
+
+| seq | kind | node | notes |
+|---|---|---|---|
+| 1 | `run_started` | — | |
+| 2 | `graph_patched` | — | add `[quote, hold_inventory]` |
+| 3 | `task_started` | `hold_inventory` | agent `inventory_hold` |
+| 4 | `task_started` | `quote` | agent `vendor_quote` |
+| 5 | `task_failed` | `quote` | `failure_class=transient` |
+| 6 | `task_retried` | `quote` | same task id re-armed |
+| 7 | `graph_patched` | — | `retry: [quote]` |
+| 8 | `task_started` | `quote` | attempt 2 |
+| 9 | `task_succeeded` | `quote` | ₹72,000 / Framework |
+| 10 | `task_cancelled` | `hold_inventory` | speculative hold dropped |
+| 11 | `graph_patched` | — | add `recommend`, edge `quote→recommend` |
+| 12 | `task_started` | `recommend` | agent `quote_recommender` |
+| 13 | `task_succeeded` | `recommend` | grounded answer |
+| 14 | `graph_patched` | — | `finish=true` |
+
+### Final result
+
+`Recommend Framework SKU-FRAME-13 at ₹72,000; quote recovered on attempt 2 after one transient blip.`
+
+### Evidence and provider/agent assignments
+
+| node | agent | skill | provider / model | evidence |
+|---|---|---|---|---|
+| `quote` | `vendor_quote` | `vendor_quote` | synthetic skill (no gateway call) | `price_inr=72000`, `vendor=Framework`, attempt 2 |
+| `hold_inventory` | `inventory_hold` | `hold_inventory` | — | state `cancelled`, `result=null` (no late success) |
+| `recommend` | `quote_recommender` | `answer_with_evidence` / proof `recommend` | HTTP test: `fake`/`fake`; proof fixture: `deterministic`/`proof-fixture` | cites recovered quote text |
+
+### Adversarial failure and fix
+
+**Attack:** after a permanent failure (`failure_class=permanent`), emit `GraphPatch(retry=("quote",))` (or blind-reset the node to `pending`).
+
+**Before the fix:** a raw SQL / blind `pending` reset could re-arm the node; a second attempt could succeed and let cancelled speculative work race back into the graph.
+
+**After the fix:** `GraphStore.apply_patch` raises `GraphMutationError` (`can only retry transient failures…`). The node stays `failed`. Covered by `test_adversarial_permanent_retry_rejected_after_fix` and `test_adversarial_retry_after_max_attempts_rejected`. Late results after cancellation remain discarded (`test_cancelled_hold_late_result_does_not_enter_graph`).
+
+### Reproduce from a fresh checkout
+
+```bash
+cd S13Code
+uv sync
+uv run ruff check .
+uv run pytest -q
+uv run pytest -q s13code/core/live_graph/tests/test_retry_policy.py tests/test_vendor_quote_retry.py
+```
+
+Companion harness (optional, beside this checkout):
+
+```bash
+cd ../S13Proof
+uv sync
+uv run pytest -q
+uv run python -c "import asyncio, json; from s13proof.core_scenarios.scenarios import retry_vendor_quote_prompt; print(json.dumps(asyncio.run(retry_vendor_quote_prompt()), indent=2))"
+```
+
 ## License
 
 MIT. See `LICENSE`.

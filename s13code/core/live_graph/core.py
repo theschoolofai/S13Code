@@ -26,6 +26,14 @@ class NodeState(StrEnum):
     WAITING = "waiting"
 
 
+class TransientSkillError(Exception):
+    """A skill failure that may be retried on the same task id."""
+
+
+class PermanentSkillError(Exception):
+    """A skill failure that must not be retried; dependents should escalate."""
+
+
 @dataclass(frozen=True)
 class TaskSpec:
     """A named unit of work. Task ids are planner-owned and stable on resume."""
@@ -41,7 +49,9 @@ class GraphPatch:
     """The only way a planner mutates a graph.
 
     ``connect`` uses ``(parent, child)`` pairs. A waited node can be made
-    runnable later with ``resume``; it is never silently retried.
+    runnable later with ``resume``. A failed node may be re-armed with
+    ``retry`` only when its last outcome was classified as transient and
+    attempts remain under ``metadata.max_attempts``.
     """
 
     add: tuple[TaskSpec, ...] = ()
@@ -49,6 +59,7 @@ class GraphPatch:
     cancel: tuple[str, ...] = ()
     wait: tuple[str, ...] = ()
     resume: tuple[str, ...] = ()
+    retry: tuple[str, ...] = ()
     finish: bool = False
     reason: str = ""
 
@@ -171,11 +182,27 @@ class LiveGraphExecutor:
     async def _execute(self, task: TaskSpec) -> tuple[TaskSpec, bool, dict[str, Any]]:
         worker = self.skills.get(task.skill)
         if worker is None:
-            return task, False, {"error": f"unknown skill: {task.skill}"}
+            return task, False, {
+                "error": f"unknown skill: {task.skill}",
+                "failure_class": "permanent",
+            }
         try:
             return task, True, await worker(task)
-        except Exception as exc:  # worker failures become planner-visible events
-            return task, False, {"error": f"{type(exc).__name__}: {exc}"}
+        except TransientSkillError as exc:
+            return task, False, {
+                "error": f"{type(exc).__name__}: {exc}",
+                "failure_class": "transient",
+            }
+        except PermanentSkillError as exc:
+            return task, False, {
+                "error": f"{type(exc).__name__}: {exc}",
+                "failure_class": "permanent",
+            }
+        except Exception as exc:  # unclassified failures are permanent by default
+            return task, False, {
+                "error": f"{type(exc).__name__}: {exc}",
+                "failure_class": "permanent",
+            }
 
     def _cancel_graph_cancelled_tasks(
         self,

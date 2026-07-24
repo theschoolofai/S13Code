@@ -14,7 +14,14 @@ from datetime import datetime, timedelta
 from pathlib import Path
 from typing import Any
 
-from s13code.core.live_graph import GraphPatch, GraphStore, LiveGraphExecutor, TaskSpec
+from s13code.core.live_graph import (
+    GraphPatch,
+    GraphStore,
+    LiveGraphExecutor,
+    PermanentSkillError,
+    TaskSpec,
+    TransientSkillError,
+)
 from s13code.core.memory import MemoryKind, MemoryRecord, MemoryScope, MemoryStore, Principal, SourceRef
 from s13code.core.memory.embeddings import OllamaNomicEmbedder
 from s13code.planner import ConstrainedGraphPatchPlanner
@@ -75,6 +82,28 @@ def _work_intent(prompt: str) -> tuple[str, list[TaskSpec]]:
                      {"query": "family-friendly things to do in Tokyo", "max_results": 3}, {"agent": "activity_researcher"}),
             TaskSpec("search_weather", "researcher",
                      {"query": "Tokyo Saturday weather forecast", "max_results": 3}, {"agent": "weather_researcher"}),
+        ]
+
+    vendor = re.search(
+        r"\bvendor quote for\s+(SKU-[A-Za-z0-9-]+)\b",
+        prompt, re.IGNORECASE,
+    )
+    if vendor and "hold inventory" in lower:
+        sku = vendor.group(1).upper()
+        script = "succeed_after_blip"
+        if re.search(r"\bSKU is gone\b|\bpermanent\b|\bgone forever\b", prompt, re.I):
+            script = "permanent_after_blip"
+        return "vendor_quote", [
+            TaskSpec(
+                "quote", "vendor_quote",
+                {"sku": sku, "script": script},
+                {"agent": "vendor_quote", "max_attempts": 3},
+            ),
+            TaskSpec(
+                "hold_inventory", "hold_inventory",
+                {"sku": sku},
+                {"agent": "inventory_hold"},
+            ),
         ]
     return "memory", [TaskSpec("recall", "memory_recall", {"query": prompt})]
 
@@ -185,6 +214,47 @@ class S13Runtime:
                     return self.answer_patch(graph, reason="authorized retrieval completed")
                 if event.node_id == "distill" and mode != "structured_population":
                     return self.answer_patch(graph, reason="specialist synthesis completed")
+                if mode == "vendor_quote" and event.node_id == "quote" and event.kind == "task_failed":
+                    failure_class = event.payload.get("failure_class", "permanent")
+                    node = graph.nodes["quote"]
+                    attempts = int((node.get("metadata") or {}).get("attempts", 0))
+                    max_attempts = int((node.get("metadata") or {}).get("max_attempts", 1))
+                    if failure_class == "transient" and attempts < max_attempts:
+                        return GraphPatch(
+                            retry=("quote",),
+                            reason="vendor quote failed transiently; retry same task id",
+                        )
+                    cancel = ("hold_inventory",) if graph.nodes.get("hold_inventory", {}).get("state") in {
+                        "pending", "waiting", "running",
+                    } else ()
+                    if "answer" in graph.nodes:
+                        return GraphPatch(
+                            cancel=cancel,
+                            reason="vendor quote failed permanently; cancel speculative inventory hold",
+                        )
+                    return GraphPatch(
+                        add=(TaskSpec("answer", "answer_with_evidence", {"query": prompt}),),
+                        cancel=cancel,
+                        reason="vendor quote failed permanently; cancel speculative inventory hold",
+                    )
+                if mode == "vendor_quote" and event.node_id == "quote" and event.kind == "task_succeeded":
+                    if "recommend" in graph.nodes:
+                        return GraphPatch()
+                    cancel = ("hold_inventory",) if graph.nodes.get("hold_inventory", {}).get("state") in {
+                        "pending", "waiting", "running",
+                    } else ()
+                    return GraphPatch(
+                        add=(TaskSpec("recommend", "answer_with_evidence", {"query": prompt},
+                                      {"agent": "quote_recommender"}),),
+                        connect=(("quote", "recommend"),),
+                        cancel=cancel,
+                        reason="quote landed; recommend and drop speculative hold",
+                    )
+                if mode == "vendor_quote" and event.node_id == "recommend" and event.kind == "task_succeeded":
+                    return GraphPatch(finish=True, reason="recommendation grounded in the recovered quote")
+                if mode == "vendor_quote" and event.node_id == "hold_inventory":
+                    # Speculative hold outcomes never expand the frontier.
+                    return GraphPatch()
                 if event.node_id and event.node_id.startswith(("fetch_", "search_")):
                     work = [node for node_id, node in graph.nodes.items()
                             if node_id.startswith(("fetch_", "search_"))]
@@ -272,9 +342,18 @@ class S13Runtime:
                 elif node["skill"] == "create_reminder" and result.get("artifacts"):
                     evidence.append({"text": "Calendar reminders created: " + ", ".join(result["artifacts"]),
                                      "sources": result["artifacts"], "kind": "calendar_artifact"})
+                elif node["skill"] == "vendor_quote" and result.get("text"):
+                    evidence.append({"text": result["text"],
+                                     "sources": [f"graph://{run_id}/{node_id}"], "kind": "vendor_quote"})
+                elif node["skill"] == "hold_inventory" and result.get("text"):
+                    evidence.append({"text": result["text"],
+                                     "sources": [f"graph://{run_id}/{node_id}"], "kind": "inventory_hold"})
                 elif node["state"] == "failed":
-                    evidence.append({"text": result.get("error", "task failed"),
-                                     "sources": [f"graph://{run_id}/{node_id}"], "kind": "failure"})
+                    evidence.append({
+                        "text": f"{result.get('error', 'task failed')} "
+                                f"(failure_class={result.get('failure_class', 'permanent')})",
+                        "sources": [f"graph://{run_id}/{node_id}"], "kind": "failure",
+                    })
             # Keep the prompt bounded without hiding which source supplied a claim.
             bounded, used = [], 0
             for item in evidence:
@@ -401,6 +480,30 @@ class S13Runtime:
             return {**hits, "text": result.get("text", ""), "provider": result.get("provider"),
                     "model": result.get("model"), "agent": "retriever"}
 
+        async def run_vendor_quote(task: TaskSpec) -> dict[str, Any]:
+            """Deterministic flaky vendor API: attempt 0 blips; later attempts follow script."""
+            attempts = int((task.metadata or {}).get("attempts", 0))
+            sku = task.input["sku"]
+            script = task.input.get("script", "succeed_after_blip")
+            if attempts == 0:
+                raise TransientSkillError(f"vendor timeout quoting {sku}")
+            if script == "permanent_after_blip":
+                raise PermanentSkillError(f"SKU {sku} is gone")
+            return {
+                "sku": sku,
+                "price_inr": 72000,
+                "vendor": "Framework",
+                "currency": "INR",
+                "attempt": attempts + 1,
+                "text": f"Vendor quote for {sku}: ₹72,000 from Framework after transient recovery.",
+            }
+
+        async def run_hold_inventory(task: TaskSpec) -> dict[str, Any]:
+            """Slow speculative sibling; cancellation must discard a late hold."""
+            import asyncio
+            await asyncio.sleep(0.05)
+            return {"sku": task.input["sku"], "held": True, "text": f"Speculative hold placed for {task.input['sku']}."}
+
         deterministic = DeterministicPlanner()
         planner: Any = deterministic
         if os.getenv("S13_PLANNER_LLM", "0").lower() in {"1", "true", "yes"}:
@@ -410,11 +513,20 @@ class S13Runtime:
             "memory_recall": recall, "remember_explicit_fact": remember_explicit,
             "web_search": run_search, "fetch_url": run_fetch, "index_file": run_index,
             "list_directory": list_directory, "read_file": run_read_file, "create_reminder": create_reminder,
-            "answer_with_evidence": answer, "researcher": run_researcher, "retriever": run_retriever, **role_workers,
+            "answer_with_evidence": answer, "researcher": run_researcher, "retriever": run_retriever,
+            "vendor_quote": run_vendor_quote, "hold_inventory": run_hold_inventory, **role_workers,
         }, max_workers=int(os.getenv("S13_MAX_WORKERS", "4"))).run(run_id, resume=resume)
         snapshot = self.graph.snapshot(run_id)
-        answer = snapshot.nodes.get("answer", {}).get("result", {}) or snapshot.nodes.get("formatter", {}).get("result", {})
-        answer_state = snapshot.nodes.get("answer", {}).get("state") or snapshot.nodes.get("formatter", {}).get("state")
+        answer = (
+            snapshot.nodes.get("answer", {}).get("result", {})
+            or snapshot.nodes.get("recommend", {}).get("result", {})
+            or snapshot.nodes.get("formatter", {}).get("result", {})
+        )
+        answer_state = (
+            snapshot.nodes.get("answer", {}).get("state")
+            or snapshot.nodes.get("recommend", {}).get("state")
+            or snapshot.nodes.get("formatter", {}).get("state")
+        )
         trace = {node_id: {"agent": node.get("metadata", {}).get("agent", node["skill"]), "skill": node["skill"],
                            "state": node["state"], "provider": (node.get("result") or {}).get("provider"),
                            "model": (node.get("result") or {}).get("model")}

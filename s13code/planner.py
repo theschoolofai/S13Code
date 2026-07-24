@@ -46,7 +46,9 @@ class ConstrainedGraphPatchPlanner:
 
     def _parse(self, text: str) -> GraphPatch:
         data = json.loads(text)
-        if not isinstance(data, dict) or set(data).difference({"add", "connect", "cancel", "wait", "resume", "finish", "reason"}):
+        if not isinstance(data, dict) or set(data).difference(
+            {"add", "connect", "cancel", "wait", "resume", "retry", "finish", "reason"}
+        ):
             raise ValueError("invalid GraphPatch object")
         add: list[TaskSpec] = []
         for raw in data.get("add", []):
@@ -69,13 +71,21 @@ class ConstrainedGraphPatchPlanner:
             raise ValueError("invalid connect")
         if not isinstance(data.get("finish", False), bool) or not isinstance(data.get("reason", ""), str):
             raise ValueError("invalid finish/reason")
-        return GraphPatch(tuple(add), tuple((e[0], e[1]) for e in edges), id_list("cancel"), id_list("wait"),
-                          id_list("resume"), data.get("finish", False), data.get("reason", ""))
+        return GraphPatch(
+            tuple(add), tuple((e[0], e[1]) for e in edges), id_list("cancel"), id_list("wait"),
+            id_list("resume"), id_list("retry"), data.get("finish", False), data.get("reason", ""),
+        )
 
     def _prompt(self, graph: GraphSnapshot, event: Event) -> str:
         return json.dumps({"goal": self.goal, "event": {"kind": event.kind, "node_id": event.node_id, "payload": event.payload},
             "nodes": [{"id": i, "role": n["skill"], "state": n["state"]} for i, n in graph.nodes.items()],
             "allowed_roles": sorted(self.roles),
             "patch_schema": {"add": [{"id": "safe_id", "role": "allowed_role", "input": {}, "metadata": {"agent": "role"}}],
-                "connect": [["parent", "child"]], "cancel": [], "wait": [], "resume": [], "finish": False, "reason": "short"},
-            "rules": ["emit only next useful work", "roles never call tools directly", "return JSON only"]})
+                "connect": [["parent", "child"]], "cancel": [], "wait": [], "resume": [], "retry": [],
+                "finish": False, "reason": "short"},
+            "rules": [
+                "emit only next useful work",
+                "roles never call tools directly",
+                "retry only transient failures on the same task id",
+                "return JSON only",
+            ]})
