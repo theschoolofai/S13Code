@@ -8,9 +8,11 @@ from .core import (
     NodeState,
     TaskSpec,
 )
+from .retry import PermanentError, RetryPolicy, TransientError, classify_exception
 from .store import GraphStore
 
 __all__ = [
     "Event", "GraphPatch", "GraphSnapshot", "GraphStore",
-    "LiveGraphExecutor", "NodeState", "TaskSpec",
+    "LiveGraphExecutor", "NodeState", "PermanentError",
+    "RetryPolicy", "TaskSpec", "TransientError", "classify_exception",
 ]

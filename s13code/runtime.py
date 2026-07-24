@@ -14,13 +14,25 @@ from datetime import datetime, timedelta
 from pathlib import Path
 from typing import Any
 
-from s13code.core.live_graph import GraphPatch, GraphStore, LiveGraphExecutor, TaskSpec
+from s13code.core.live_graph import GraphPatch, GraphStore, LiveGraphExecutor, RetryPolicy, TaskSpec
 from s13code.core.memory import MemoryKind, MemoryRecord, MemoryScope, MemoryStore, Principal, SourceRef
 from s13code.core.memory.embeddings import OllamaNomicEmbedder
 from s13code.planner import ConstrainedGraphPatchPlanner
 from s13code.tools import fetch_url, sandbox_files, sandbox_path, web_search
 
 TextLLM = Callable[[str, str], Awaitable[dict[str, Any]]]
+
+
+def _default_retry_policy() -> RetryPolicy:
+    """Default retry policy for network-bound skills (``fetch_url``, ``web_search``).
+
+    Only these skills get a policy: LLM-shaped answers are intentionally
+    not retried because a repeated prompt without a semantic idempotency
+    contract can produce a subtly different answer, and any per-attempt
+    provider cost would double silently.  Backoff is short so tests stay
+    fast; a real production value would be measured against provider SLAs.
+    """
+    return RetryPolicy(max_attempts=3, backoff_ms=(20, 40, 80))
 
 
 def _work_intent(prompt: str) -> tuple[str, list[TaskSpec]]:
@@ -52,13 +64,15 @@ def _work_intent(prompt: str) -> tuple[str, list[TaskSpec]]:
 
     urls = re.findall(r"https?://[^\s)>]+", prompt)
     if urls and any(word in lower for word in ("fetch", "read", "tell me")):
-        return "fetch", [TaskSpec(f"fetch_{i + 1}", "fetch_url", {"url": url.rstrip(".,")})
+        return "fetch", [TaskSpec(f"fetch_{i + 1}", "fetch_url", {"url": url.rstrip(".,")},
+                                   retry_policy=_default_retry_policy())
                          for i, url in enumerate(urls)]
 
     quoted_search = re.search(r"\bsearch for\s+['\"]([^'\"]+)['\"]", prompt, re.IGNORECASE)
     if quoted_search:
         return "search_fetch", [TaskSpec("search", "web_search",
-                                         {"query": quoted_search.group(1), "max_results": 3})]
+                                         {"query": quoted_search.group(1), "max_results": 3},
+                                         retry_policy=_default_retry_policy())]
 
     population = re.search(r"populations? of (.+?)(?:\s+and\s+(?:tell|compare|identify|return)|\.|$)", prompt, re.IGNORECASE)
     if population:
@@ -173,7 +187,8 @@ class S13Runtime:
                     hits = event.payload.get("hits", [])[:3]
                     if not hits:
                         return self.answer_patch(graph, reason="search returned no URLs; explain the failure")
-                    tasks = tuple(TaskSpec(f"fetch_{i + 1}", "fetch_url", {"url": hit["url"]})
+                    tasks = tuple(TaskSpec(f"fetch_{i + 1}", "fetch_url", {"url": hit["url"]},
+                                            retry_policy=_default_retry_policy())
                                   for i, hit in enumerate(hits) if hit.get("url"))
                     return GraphPatch(add=tasks, connect=tuple(("search", task.id) for task in tasks),
                                       reason="search outcome discovered concrete pages; fetch them in parallel")

@@ -13,6 +13,8 @@ from dataclasses import dataclass, field
 from enum import StrEnum
 from typing import TYPE_CHECKING, Any, Awaitable, Callable, Protocol
 
+from .retry import RetryPolicy, classify_exception
+
 if TYPE_CHECKING:
     from .store import GraphStore
 
@@ -28,12 +30,20 @@ class NodeState(StrEnum):
 
 @dataclass(frozen=True)
 class TaskSpec:
-    """A named unit of work. Task ids are planner-owned and stable on resume."""
+    """A named unit of work. Task ids are planner-owned and stable on resume.
+
+    ``retry_policy`` is opt-in: when ``None`` (the default) the worker runs
+    at most once, preserving pre-existing behavior for every existing skill
+    and test.  When set, transient failures are journalled and retried up to
+    ``max_attempts`` times, and a scheduled retry is dropped if the node is
+    cancelled during backoff.
+    """
 
     id: str
     skill: str
     input: dict[str, Any] = field(default_factory=dict)
     metadata: dict[str, Any] = field(default_factory=dict)
+    retry_policy: RetryPolicy | None = None
 
 
 @dataclass(frozen=True)
@@ -126,7 +136,7 @@ class LiveGraphExecutor:
                     if ready:
                         self.store.mark_running(run_id, ready)
                         for task in ready:
-                            in_flight[asyncio.create_task(self._execute(task))] = task
+                            in_flight[asyncio.create_task(self._execute(run_id, task))] = task
 
             if not in_flight:
                 # No ready local work is either a genuinely finished run or a
@@ -168,14 +178,50 @@ class LiveGraphExecutor:
                 self._cancel_graph_cancelled_tasks(run_id, in_flight, cancel_all=True)
         return self._report(run_id, executed)
 
-    async def _execute(self, task: TaskSpec) -> tuple[TaskSpec, bool, dict[str, Any]]:
+    async def _execute(self, run_id: str, task: TaskSpec) -> tuple[TaskSpec, bool, dict[str, Any]]:
+        """Run one worker with the task's opt-in retry policy.
+
+        Behavior without a policy is unchanged: exactly one attempt,
+        any exception becomes a ``task_failed`` outcome.  With a policy,
+        transient failures emit a ``task_retry_scheduled`` event, sleep
+        the configured backoff, then re-check whether the graph decided
+        to cancel this node while we slept before launching another
+        attempt.  A late attempt on a cancelled node is intentionally
+        dropped: cancellation is a graph decision, not an execution race
+        the worker gets to win.
+        """
         worker = self.skills.get(task.skill)
         if worker is None:
             return task, False, {"error": f"unknown skill: {task.skill}"}
-        try:
-            return task, True, await worker(task)
-        except Exception as exc:  # worker failures become planner-visible events
-            return task, False, {"error": f"{type(exc).__name__}: {exc}"}
+        policy = task.retry_policy
+        max_attempts = policy.max_attempts if policy is not None else 1
+        attempt = 1
+        while True:
+            try:
+                payload = await worker(task)
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:  # worker failures become planner-visible events
+                classification = classify_exception(exc, policy)
+                if classification == "permanent" or attempt >= max_attempts:
+                    return task, False, {"error": f"{type(exc).__name__}: {exc}"}
+                backoff_ms = policy.backoff_for(attempt) if policy is not None else 0
+                self.store.record_retry_scheduled(
+                    run_id, task.id, attempt=attempt, backoff_ms=backoff_ms,
+                    error=f"{type(exc).__name__}: {exc}",
+                )
+                await asyncio.sleep(backoff_ms / 1000)
+                # A sibling outcome may have driven the planner to cancel
+                # this task while we slept.  The outer loop's guard would
+                # already drop a late successful payload, but running the
+                # next attempt would still leak the worker's side effects
+                # (network call, memory write) past the cancellation. Bail
+                # here so nothing observable happens after the cancel.
+                if self.store.node_state(run_id, task.id) == NodeState.CANCELLED:
+                    raise asyncio.CancelledError
+                attempt += 1
+                continue
+            return task, True, payload
 
     def _cancel_graph_cancelled_tasks(
         self,
