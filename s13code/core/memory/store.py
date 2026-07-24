@@ -19,6 +19,10 @@ class PermissionDenied(PermissionError):
     pass
 
 
+class StaleVersionError(Exception):
+    """Raised when the caller's expected_version does not match the current document version."""
+
+
 class MemoryStore:
     """Local SQLite memory with explicit scope, provenance and lifecycle rules.
 
@@ -136,50 +140,70 @@ class MemoryStore:
 
     def ingest_document(self, *, source_text: str, prepared_text: str, chunks: list["DocumentChunk"],
                         source_uri: str, scope: MemoryScope, source_author: str,
-                        preprocessing: str) -> dict[str, object]:
-        """Atomically replace a source's active chunks with a new content version."""
+                        preprocessing: str, expected_version: int | None = None) -> dict[str, object]:
+        """Atomically replace a source's active chunks with a new content version.
+
+        ``expected_version`` is an optimistic-locking guard.  When provided the
+        call is only accepted if the document's current version equals
+        ``expected_version``; otherwise :class:`StaleVersionError` is raised and
+        the store is left unchanged.  Omit the argument (or pass ``None``) for
+        an unconditional write — the original behaviour.
+
+        The active-row read and the version check are both performed inside the
+        write transaction so that the check and the write are atomic and cannot
+        race under concurrent ingestion.
+        """
         source_hash = hashlib.sha256(source_text.encode("utf-8")).hexdigest()
         prepared_hash = hashlib.sha256(prepared_text.encode("utf-8")).hexdigest()
         document_id = self._document_id(scope, source_uri)
-        active = self.db.execute("SELECT * FROM documents WHERE document_id=? AND state='active'", (document_id,)).fetchone()
-        if active and active["source_sha256"] == source_hash and active["prepared_sha256"] == prepared_hash:
-            rows = self.db.execute("SELECT id FROM records WHERE status='current' AND kind='document_chunk' "
-                                   "AND json_extract(metadata_json, '$.document_id')=? ORDER BY json_extract(metadata_json, '$.ordinal')", (document_id,)).fetchall()
-            return {"document_id": document_id, "version": active["version"], "idempotent": True,
-                    "record_ids": [row["id"] for row in rows], "source_sha256": source_hash,
-                    "prepared_sha256": prepared_hash}
-        version = (int(active["version"]) + 1) if active else 1
+        version = 0
         record_ids: list[str] = []
-        try:
-            with self.db:
-                if active:
-                    self.db.execute("UPDATE documents SET state='superseded' WHERE document_id=? AND state='active'", (document_id,))
-                    self.db.execute("UPDATE records SET status='superseded' WHERE status='current' AND json_extract(metadata_json, '$.document_id')=?", (document_id,))
-                self.db.execute("INSERT INTO documents VALUES (?, ?, 'active', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)", (
-                    document_id, version, scope.tenant_id, scope.project_id, scope.user_id, scope.agent_id, scope.run_id,
-                    source_uri, source_hash, prepared_hash, preprocessing, utcnow(),
-                ))
-                for chunk in chunks:
-                    metadata = {
-                        "document_id": document_id, "document_version": version, "heading": chunk.heading,
-                        "ordinal": chunk.ordinal, "previous": chunk.previous_ordinal, "next": chunk.next_ordinal,
-                        "segmentation": chunk.segmentation, "preprocessing": preprocessing,
-                        "source_sha256": source_hash, "prepared_sha256": prepared_hash,
-                        "source_start_char": chunk.source_start_char, "source_end_char": chunk.source_end_char,
-                        "source_start_word": chunk.source_start_word, "source_end_word": chunk.source_end_word,
-                    }
-                    record = MemoryRecord(MemoryKind.DOCUMENT_CHUNK, scope, chunk.text,
-                        [SourceRef(source_uri, source_author, excerpt=chunk.text)], Principal("gateway", "gateway"), metadata=metadata)
-                    self._write(record, audit=False)
-                    record_ids.append(record.id)
-                audit = MemoryRecord(MemoryKind.AUDIT, scope, f"index document {document_id} v{version}", [],
-                    Principal("memory-gateway", "gateway"), metadata={"document_id": document_id, "version": version,
-                    "chunks": len(record_ids), "source_sha256": source_hash})
-                self._write(audit, audit=False)
-        except Exception:
-            # `with self.db` rolled back documents, chunks and the one audit
-            # record together. The existing vector sidecar remains valid.
-            raise
+        with self.db:
+            # Re-fetch inside the transaction: the check and the first write are
+            # now part of the same atomic unit, preventing TOCTOU races.
+            active = self.db.execute(
+                "SELECT * FROM documents WHERE document_id=? AND state='active'", (document_id,)
+            ).fetchone()
+            if expected_version is not None:
+                current_v = int(active["version"]) if active else 0
+                if current_v != expected_version:
+                    raise StaleVersionError(
+                        f"expected version {expected_version}, current {current_v}"
+                    )
+            if active and active["source_sha256"] == source_hash and active["prepared_sha256"] == prepared_hash:
+                rows = self.db.execute(
+                    "SELECT id FROM records WHERE status='current' AND kind='document_chunk' "
+                    "AND json_extract(metadata_json, '$.document_id')=? "
+                    "ORDER BY json_extract(metadata_json, '$.ordinal')", (document_id,)
+                ).fetchall()
+                return {"document_id": document_id, "version": active["version"], "idempotent": True,
+                        "record_ids": [row["id"] for row in rows], "source_sha256": source_hash,
+                        "prepared_sha256": prepared_hash}
+            version = (int(active["version"]) + 1) if active else 1
+            if active:
+                self.db.execute("UPDATE documents SET state='superseded' WHERE document_id=? AND state='active'", (document_id,))
+                self.db.execute("UPDATE records SET status='superseded' WHERE status='current' AND json_extract(metadata_json, '$.document_id')=?", (document_id,))
+            self.db.execute("INSERT INTO documents VALUES (?, ?, 'active', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)", (
+                document_id, version, scope.tenant_id, scope.project_id, scope.user_id, scope.agent_id, scope.run_id,
+                source_uri, source_hash, prepared_hash, preprocessing, utcnow(),
+            ))
+            for chunk in chunks:
+                metadata = {
+                    "document_id": document_id, "document_version": version, "heading": chunk.heading,
+                    "ordinal": chunk.ordinal, "previous": chunk.previous_ordinal, "next": chunk.next_ordinal,
+                    "segmentation": chunk.segmentation, "preprocessing": preprocessing,
+                    "source_sha256": source_hash, "prepared_sha256": prepared_hash,
+                    "source_start_char": chunk.source_start_char, "source_end_char": chunk.source_end_char,
+                    "source_start_word": chunk.source_start_word, "source_end_word": chunk.source_end_word,
+                }
+                record = MemoryRecord(MemoryKind.DOCUMENT_CHUNK, scope, chunk.text,
+                    [SourceRef(source_uri, source_author, excerpt=chunk.text)], Principal("gateway", "gateway"), metadata=metadata)
+                self._write(record, audit=False)
+                record_ids.append(record.id)
+            audit = MemoryRecord(MemoryKind.AUDIT, scope, f"index document {document_id} v{version}", [],
+                Principal("memory-gateway", "gateway"), metadata={"document_id": document_id, "version": version,
+                "chunks": len(record_ids), "source_sha256": source_hash})
+            self._write(audit, audit=False)
         self._ensure_vector_index()
         return {"document_id": document_id, "version": version, "idempotent": False, "record_ids": record_ids,
                 "source_sha256": source_hash, "prepared_sha256": prepared_hash}
