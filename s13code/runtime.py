@@ -22,6 +22,18 @@ from s13code.tools import fetch_url, sandbox_files, sandbox_path, web_search
 
 TextLLM = Callable[[str, str], Awaitable[dict[str, Any]]]
 
+# Retry policy: transient vs. permanent failure. Scoped to tools.py's own
+# httpx-based skills (fetch_url/web_search) and sandbox errors — gateway/LLM
+# failures (RuntimeError from GatewayClient) are deliberately excluded, since
+# glc_v3 already retries/load-balances across providers before giving up;
+# retrying at this layer on top of that would just be redundant.
+RETRY_TRANSIENT_ERRORS = {
+    "TimeoutException", "ConnectError", "ConnectTimeout", "ReadTimeout",
+    "RemoteProtocolError", "HTTPStatusError",
+}
+RETRY_PERMANENT_ERRORS = {"PermissionError", "FileNotFoundError", "NotADirectoryError", "ValueError"}
+RETRY_MAX_ATTEMPTS = 2
+
 
 def _work_intent(prompt: str) -> tuple[str, list[TaskSpec]]:
     """Choose the first useful frontier from the non-browser skill surface.
@@ -185,14 +197,43 @@ class S13Runtime:
                     return self.answer_patch(graph, reason="authorized retrieval completed")
                 if event.node_id == "distill" and mode != "structured_population":
                     return self.answer_patch(graph, reason="specialist synthesis completed")
+                if event.kind == "task_failed" and event.node_id not in (None, "answer"):
+                    error_type = event.payload.get("error", "").split(":", 1)[0]
+                    if error_type in RETRY_TRANSIENT_ERRORS:
+                        failed = graph.nodes[event.node_id]
+                        metadata = failed.get("metadata", {})
+                        attempt = metadata.get("attempt", 0)
+                        if attempt < RETRY_MAX_ATTEMPTS:
+                            # Base the new id on the ORIGINAL failed node, not
+                            # event.node_id itself — once a retry (e.g.
+                            # fetch_1_retry1) fails again, event.node_id is
+                            # already "fetch_1_retry1", and naively appending
+                            # would produce "fetch_1_retry1_retry2" instead of
+                            # the intended "fetch_1_retry2".
+                            original_id = metadata.get("original_id", event.node_id)
+                            retry_id = f"{original_id}_retry{attempt + 1}"
+                            return GraphPatch(
+                                add=(TaskSpec(retry_id, failed["skill"], failed["input"],
+                                             {**metadata, "attempt": attempt + 1, "original_id": original_id}),),
+                                reason=f"transient failure ({error_type}); retry {attempt + 1}/{RETRY_MAX_ATTEMPTS}",
+                            )
                 if event.node_id and event.node_id.startswith(("fetch_", "search_")):
                     work = [node for node_id, node in graph.nodes.items()
                             if node_id.startswith(("fetch_", "search_"))]
                     if work and all(node["state"] in {"succeeded", "failed", "cancelled"} for node in work):
-                        if mode in {"fetch", "search_fetch", "parallel_search", "structured_population"} and "distill" not in graph.nodes:
-                            parents = tuple(node_id for node_id in graph.nodes if node_id.startswith("search_"))
-                            if not parents:
-                                parents = tuple(node_id for node_id in graph.nodes if node_id.startswith("fetch_"))
+                        # Only ever connect distill from parents that actually
+                        # succeeded. store.ready() requires every parent edge
+                        # to be SUCCEEDED (not just terminal) before a child
+                        # becomes runnable, so connecting distill to a failed
+                        # parent — e.g. every retry attempt for a URL
+                        # exhausting its budget — leaves distill permanently
+                        # pending and the run never reaches an answer.
+                        parents = tuple(node_id for node_id, node in graph.nodes.items()
+                                        if node_id.startswith("search_") and node["state"] == "succeeded")
+                        if not parents:
+                            parents = tuple(node_id for node_id, node in graph.nodes.items()
+                                            if node_id.startswith("fetch_") and node["state"] == "succeeded")
+                        if mode in {"fetch", "search_fetch", "parallel_search", "structured_population"} and "distill" not in graph.nodes and parents:
                             return GraphPatch(add=(TaskSpec("distill", "distiller", {"query": prompt}, {"agent": "distiller"}),),
                                               connect=tuple((parent, "distill") for parent in parents),
                                               reason="research evidence landed; specialist synthesis can begin")
