@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 from fastapi import APIRouter, HTTPException, Request
+from s13code.core.memory import StaleVersionError
 from pydantic import BaseModel, Field
 
 from s13code.core.memory import MemoryKind, MemoryScope, Principal
@@ -43,6 +44,7 @@ class IndexBody(ScopeBody):
     text: str = Field(min_length=1, max_length=500_000)
     source_uri: str
     source_author: str = "indexer"
+    expected_version: int | None = None
 
 
 class SearchBody(ScopeBody):
@@ -83,8 +85,14 @@ async def fact(body: FactBody, request: Request):
 
 @router.post("/documents")
 async def document(body: IndexBody, request: Request):
-    return request.app.state.s13_runtime.index_document(text=body.text, source_uri=body.source_uri,
-                                                        scope=body.scope(), source_author=body.source_author)
+    try:
+        return request.app.state.s13_runtime.index_document(
+            text=body.text, source_uri=body.source_uri,
+            scope=body.scope(), source_author=body.source_author,
+            expected_version=body.expected_version,
+        )
+    except StaleVersionError as exc:
+        raise HTTPException(409, str(exc)) from exc
 
 
 @router.post("/memory/search")

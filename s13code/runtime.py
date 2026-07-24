@@ -745,12 +745,14 @@ class S13Runtime:
                                    supersedes_id=supersedes_id))
         return {"id": record.id, "status": record.status, "sources": [source.uri for source in record.sources]}
 
-    def index_document(self, *, text: str, source_uri: str, scope: MemoryScope, source_author: str) -> dict[str, Any]:
+    def index_document(self, *, text: str, source_uri: str, scope: MemoryScope,
+                       source_author: str, expected_version: int | None = None) -> dict[str, Any]:
         from s13code.core.memory.chunking import prepare_markdown, semantic_chunks
         prepared, preprocessing = prepare_markdown(text)
         chunks = semantic_chunks(prepared, self.memory.embedder, preprocess=False)
         ingested = self.memory.ingest_document(source_text=text, prepared_text=prepared, chunks=chunks,
-            source_uri=source_uri, scope=scope, source_author=source_author, preprocessing=preprocessing)
+            source_uri=source_uri, scope=scope, source_author=source_author, preprocessing=preprocessing,
+            expected_version=expected_version)
         manifest = [{"id": record_id, "ordinal": chunk.ordinal, "heading": chunk.heading,
                      "words": len(chunk.text.split()), "text": chunk.text, "segmentation": chunk.segmentation,
                      "source_start_char": chunk.source_start_char, "source_end_char": chunk.source_end_char,

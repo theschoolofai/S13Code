@@ -6,9 +6,9 @@ rules.
 """
 
 from .models import MemoryKind, MemoryRecord, MemoryScope, Principal, SourceRef
-from .store import MemoryStore, PermissionDenied
+from .store import MemoryStore, PermissionDenied, StaleVersionError
 
 __all__ = [
     "MemoryKind", "MemoryRecord", "MemoryScope", "Principal", "SourceRef",
-    "MemoryStore", "PermissionDenied",
+    "MemoryStore", "PermissionDenied", "StaleVersionError",
 ]
