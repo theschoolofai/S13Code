@@ -79,9 +79,18 @@ class OfficialA2AServicer(pb_grpc.A2AServiceServicer):
         await self._auth(context)
         task=self.core.tasks.get(request.id)
         if not task: await context.abort(grpc.StatusCode.NOT_FOUND,"task not found")
-        yield p.StreamResponse(task=_task(task))
-        while task.state not in {TaskState.COMPLETED,TaskState.FAILED,TaskState.CANCELED}:
-            await asyncio.sleep(.02); yield p.StreamResponse(task=_task(task))
+        # Classify the snapshot that is actually transmitted, not the live task
+        # after the yield resumes. The task can reach a terminal state while the
+        # generator is suspended, and the previous shape then ended the stream
+        # having sent only a non-terminal snapshot. Because `GraphA2ARemote.wait`
+        # keeps the last event, a waiting graph node resumed on evidence that
+        # had not arrived. Terminal states are final, so a snapshot classified
+        # terminal is safe to treat as the last one.
+        while True:
+            snapshot=_task(task); terminal=task.state in {TaskState.COMPLETED,TaskState.FAILED,TaskState.CANCELED}
+            yield p.StreamResponse(task=snapshot)
+            if terminal: return
+            await asyncio.sleep(.02)
     async def CreateTaskPushNotificationConfig(self, request, context): await self._auth(context); return self.pushes.put(request)
     async def GetTaskPushNotificationConfig(self, request, context):
         await self._auth(context)
@@ -102,9 +111,19 @@ class GraphA2ARemote:
     def __init__(self, stub): self.stub=stub
     async def start(self, request: p.SendMessageRequest) -> p.Task: return (await self.stub.SendMessage(request)).task
     async def wait(self, task_id: str) -> p.Task:
+        """Return the task's terminal snapshot, never a stale non-terminal one.
+
+        A subscription that ends without a terminal update is a protocol
+        violation, but it is one a graph must survive: resuming a node on a
+        `WORKING` snapshot advances the graph on evidence that never arrived.
+        The stream is therefore treated as a hint and confirmed with `GetTask`.
+        """
         final=None
         async for event in self.stub.SubscribeToTask(p.SubscribeToTaskRequest(id=task_id)):
             final=event.task
+        terminal={p.TASK_STATE_COMPLETED,p.TASK_STATE_FAILED,p.TASK_STATE_CANCELED,p.TASK_STATE_REJECTED}
+        if final is None or final.status.state not in terminal:
+            final=await self.stub.GetTask(p.GetTaskRequest(id=task_id))
         return final
     async def cancel(self, task_id: str) -> p.Task: return await self.stub.CancelTask(p.CancelTaskRequest(id=task_id))
 
@@ -115,17 +134,29 @@ class A2AGraphBridge:
         self.remote, self.remote_ids, self.results = remote, {}, {}
 
     async def dispatch_waiting(self, store, run_id: str, node_id: str, request: p.SendMessageRequest) -> p.Task:
+        """Delegate a bounded task and rejoin the waiting node with its artifact.
+
+        ``remote.wait`` is a long await. The node can be cancelled while it
+        runs — by a lost speculation, by an operator, or by the graph finishing.
+        The remote artifact is therefore offered to the store's admission gate
+        *before* it is cached or journalled; a refused artifact is journalled as
+        ``result_refused`` and never reaches ``self.results``.
+        """
         if store.node_state(run_id, node_id) != NodeState.WAITING:
             raise ValueError(f"graph node {node_id} must be waiting before A2A dispatch")
         started = await self.remote.start(request)
         self.remote_ids[(run_id, node_id)] = started.id
         final = await self.remote.wait(started.id)
+        summary = {"remote_task_id": final.id, "state": final.status.state}
+        admitted, _ = store.guard_external_join(run_id, node_id, summary, source="a2a")
+        if not admitted:
+            # Journalled as `result_refused`; the artifact is not cached, so a
+            # later resume cannot serve a cancelled node's remote payload.
+            return final
         self.results[(run_id, node_id)] = final
-        event = store.record_external_event(run_id, "a2a_task_completed", node_id,
-                                            {"remote_task_id": final.id, "state": final.status.state})
-        if store.node_state(run_id, node_id) == NodeState.WAITING:
-            store.apply_patch(run_id, GraphPatch(resume=(node_id,), reason="official A2A subscription completed"),
-                              trigger_event=event.sequence)
+        event = store.record_external_event(run_id, "a2a_task_completed", node_id, summary)
+        store.apply_patch(run_id, GraphPatch(resume=(node_id,), reason="official A2A subscription completed"),
+                          trigger_event=event.sequence)
         return final
 
     async def result_skill(self, task) -> dict:

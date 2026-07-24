@@ -69,8 +69,11 @@ class ConstrainedGraphPatchPlanner:
             raise ValueError("invalid connect")
         if not isinstance(data.get("finish", False), bool) or not isinstance(data.get("reason", ""), str):
             raise ValueError("invalid finish/reason")
-        return GraphPatch(tuple(add), tuple((e[0], e[1]) for e in edges), id_list("cancel"), id_list("wait"),
-                          id_list("resume"), data.get("finish", False), data.get("reason", ""))
+        # Keyword form on purpose: GraphPatch grew a `speculate` field, and a
+        # positional call would silently bind `finish` to it.
+        return GraphPatch(add=tuple(add), connect=tuple((e[0], e[1]) for e in edges), cancel=id_list("cancel"),
+                          wait=id_list("wait"), resume=id_list("resume"),
+                          finish=data.get("finish", False), reason=data.get("reason", ""))
 
     def _prompt(self, graph: GraphSnapshot, event: Event) -> str:
         return json.dumps({"goal": self.goal, "event": {"kind": event.kind, "node_id": event.node_id, "payload": event.payload},
