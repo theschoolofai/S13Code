@@ -5,22 +5,66 @@ S13Core components into the code path used by HTTP and channel messages.
 """
 from __future__ import annotations
 
+import asyncio
 import os
 import re
 import json
+import time
 import uuid
 from collections.abc import Awaitable, Callable
 from datetime import datetime, timedelta
 from pathlib import Path
 from typing import Any
 
-from s13code.core.live_graph import GraphPatch, GraphStore, LiveGraphExecutor, TaskSpec
+import httpx
+
+from s13code.core.a2a_adapter.client import A2AClient
+from s13code.core.a2a_adapter.push_receiver import DurableA2APushReceiver
+from s13code.core.a2a_adapter.trust import AgentCardTrustPolicy
+from s13code.core.live_graph import GraphPatch, GraphStore, LiveGraphExecutor, NodeState, TaskSpec
 from s13code.core.memory import MemoryKind, MemoryRecord, MemoryScope, MemoryStore, Principal, SourceRef
 from s13code.core.memory.embeddings import OllamaNomicEmbedder
 from s13code.planner import ConstrainedGraphPatchPlanner
 from s13code.tools import fetch_url, sandbox_files, sandbox_path, web_search
 
 TextLLM = Callable[[str, str], Awaitable[dict[str, Any]]]
+
+# Capitalized command/filler words that can precede a proper-noun list
+# ("For Lagos, ...", "Find the populations of Lagos, ...") and would
+# otherwise be swept into the list by _extract_entity_list's generic
+# Title-Case matching.
+_ENTITY_LIST_STOPWORDS = frozenset({
+    "a", "an", "the", "for", "find", "get", "show", "list", "give", "tell",
+    "compare", "identify", "return", "what", "which", "please", "me", "us",
+    "current", "between", "among", "in", "of",
+})
+
+
+def _extract_entity_list(prompt: str) -> list[str] | None:
+    """Pull a comma/"and"-joined list of proper-noun-like items out of a
+    prompt, wherever it falls in the sentence.
+
+    Deliberately word-order agnostic: "populations of X, Y, and Z" and
+    "For X, Y, and Z, find populations" both yield [X, Y, Z]. Scans every
+    Title-Case run in the prompt and keeps the longest one that looks like
+    an actual list (2+ items), so a single sentence-leading capitalized verb
+    ("Find the ...") never masquerades as a one-item list.
+    """
+    item = r"[A-Z][\w'.-]*(?:\s+[A-Z][\w'.-]*)*"
+    pattern = re.compile(rf"{item}(?:\s*,\s*{item})*(?:,?\s+and\s+{item})?")
+    best: list[str] = []
+    for match in pattern.finditer(prompt):
+        items: list[str] = []
+        for raw in re.split(r",|\band\b", match.group(0)):
+            words = raw.split()
+            while words and words[0].lower() in _ENTITY_LIST_STOPWORDS:
+                words.pop(0)
+            if words:
+                words[-1] = words[-1].rstrip(".,;:!?")
+                items.append(" ".join(words))
+        if len(items) > len(best):
+            best = items
+    return best if len(best) >= 2 else None
 
 
 def _work_intent(prompt: str) -> tuple[str, list[TaskSpec]]:
@@ -51,6 +95,15 @@ def _work_intent(prompt: str) -> tuple[str, list[TaskSpec]]:
         return "birthday_reminder", [TaskSpec("recall", "memory_recall", {"query": prompt})]
 
     urls = re.findall(r"https?://[^\s)>]+", prompt)
+    race_words = ("whichever", "race", "fastest to respond", "first to respond")
+    if len(urls) >= 2 and any(word in lower for word in race_words):
+        # Speculative work, not a pre-committed wave: every candidate starts
+        # racing immediately, but only one input — whichever succeeds first
+        # with real content — ever earns a downstream answer. The others are
+        # cancelled outcomes, not silently-ignored ones (see the
+        # DeterministicPlanner branch keyed on this mode).
+        return "race_fetch", [TaskSpec(f"fetch_{i + 1}", "fetch_url", {"url": url.rstrip(".,")})
+                              for i, url in enumerate(urls)]
     if urls and any(word in lower for word in ("fetch", "read", "tell me")):
         return "fetch", [TaskSpec(f"fetch_{i + 1}", "fetch_url", {"url": url.rstrip(".,")})
                          for i, url in enumerate(urls)]
@@ -60,14 +113,15 @@ def _work_intent(prompt: str) -> tuple[str, list[TaskSpec]]:
         return "search_fetch", [TaskSpec("search", "web_search",
                                          {"query": quoted_search.group(1), "max_results": 3})]
 
-    population = re.search(r"populations? of (.+?)(?:\s+and\s+(?:tell|compare|identify|return)|\.|$)", prompt, re.IGNORECASE)
-    if population:
-        cities = [part.strip() for part in re.split(r",|\band\b", population.group(1)) if part.strip()]
-        mode = "structured_population" if any(word in lower for word in ("structured", "growing fastest")) else "parallel_search"
-        return mode, [TaskSpec(f"search_{i + 1}", "researcher",
-            {"query": f"current population and population growth rate of {city}" if mode == "structured_population" else f"current population of {city}",
-             "max_results": 3, "subject": city}, {"agent": "researcher"})
-            for i, city in enumerate(cities)]
+    if re.search(r"\bpopulations?\b", prompt, re.IGNORECASE):
+        cities = _extract_entity_list(prompt)
+        if cities:
+            structured_signal = ("structured", "growing fastest", "fastest growing", "growth rate")
+            mode = "structured_population" if any(word in lower for word in structured_signal) else "parallel_search"
+            return mode, [TaskSpec(f"search_{i + 1}", "researcher",
+                {"query": f"current population and population growth rate of {city}" if mode == "structured_population" else f"current population of {city}",
+                 "max_results": 3, "subject": city}, {"agent": "researcher"})
+                for i, city in enumerate(cities)]
 
     if "family-friendly" in lower and "weather" in lower:
         return "parallel_search", [
@@ -91,20 +145,191 @@ class S13Runtime:
         self.root.mkdir(parents=True, exist_ok=True)
         self.memory = MemoryStore(self.root / "memory.sqlite", embedder=OllamaNomicEmbedder())
         self.graph = GraphStore(self.root / "graph.sqlite")
+        # A2A remote-specialist demo: this process's own base URL (it acts as
+        # both the coordinator and, via its own A2A endpoint, "the remote
+        # agent"), plus a registry of futures the push-callback route resolves.
+        self.a2a_base_url = os.getenv("S13_BASE_URL", f"http://127.0.0.1:{os.getenv('S13_PORT', '8113')}").rstrip("/")
+        self.a2a_push_waiters: dict[str, asyncio.Future] = {}
+        self.a2a_dispatch_results: dict[str, dict[str, Any]] = {}
+        # Durable counterpart to a2a_push_waiters: dispatch registration and
+        # delivery both survive a process restart, so a resumed run never
+        # depends on the in-memory future or the original dispatch
+        # coroutine still being alive. See push_receiver.py.
+        self.a2a_push_receiver = DurableA2APushReceiver(self.root / "a2a_push.sqlite")
+        self.recover_a2a_pushes()
 
     def close(self) -> None:
         self.memory.close()
         self.graph.close()
+        self.a2a_push_receiver.close()
+
+    @staticmethod
+    def _artifact_text(task_wire: dict[str, Any]) -> str:
+        artifacts = task_wire.get("artifacts") or []
+        if not artifacts:
+            return ""
+        parts = artifacts[0].get("parts") or []
+        return " ".join(str(part.get("text", "")) for part in parts if part.get("kind") == "text" or "text" in part)
+
+    def _a2a_client(self) -> tuple[httpx.AsyncClient, A2AClient]:
+        bearer_tokens = [item.strip() for item in os.getenv("S13_A2A_BEARER_TOKENS", "").split(",") if item.strip()]
+        auth_headers = {"Authorization": f"Bearer {bearer_tokens[0]}"} if bearer_tokens else {}
+        http = httpx.AsyncClient(timeout=120)
+        trust = AgentCardTrustPolicy(key_resolver=lambda kid: None, require_signature=False)
+        return http, A2AClient(http, trust, auth_headers=auth_headers)
+
+    @staticmethod
+    async def _poll_until_terminal(client: A2AClient, agent, remote_task_id: str,
+                                    *, deadline_seconds: float = 100) -> dict[str, Any]:
+        current = await client.get(agent, remote_task_id)
+        deadline = time.monotonic() + deadline_seconds
+        while current.get("status", {}).get("state") not in {"completed", "failed", "canceled"} and time.monotonic() < deadline:
+            await asyncio.sleep(0.03)
+            current = await client.get(agent, remote_task_id)
+        return current
+
+    async def _dispatch_a2a_remote(self, run_id: str, node_id: str, task_text: str, mode_choice: str) -> None:
+        """Really dispatch to this server's own A2A endpoint, wait for the
+        real remote task to complete under the chosen interaction mode, then
+        resume the graph node that parked itself waiting for it.
+
+        Only ever called for a *fresh* dispatch (never called again on
+        resume if a dispatch already exists for this node -- see
+        `_reconcile_a2a_dispatch` and `run()`'s tail below, which is what
+        actually closes the blind-redispatch gap)."""
+        dispatch_text = f"(slow) {task_text}"
+        remote_task_id: str | None = None
+        artifact_text = ""
+        http, client = self._a2a_client()
+        async with http:
+            agent = await client.discover(self.a2a_base_url)
+            if mode_choice == "sse":
+                async for update in client.stream(agent, dispatch_text):
+                    remote_task_id = update.get("id")
+                    if update.get("status", {}).get("state") == "completed":
+                        artifact_text = self._artifact_text(update)
+                        break
+            elif mode_choice == "push":
+                dispatch_id = uuid.uuid4().hex
+                push_url = f"{self.a2a_base_url}/v1/a2a-demo/push/{dispatch_id}"
+                # Durable *before* the outbound send: a crash right after
+                # this line still leaves a recoverable, if unsent, dispatch.
+                self.a2a_push_receiver.register(dispatch_id, run_id, node_id)
+                future: asyncio.Future = asyncio.get_event_loop().create_future()
+                self.a2a_push_waiters[dispatch_id] = future
+                try:
+                    sent = await client.send(agent, dispatch_text, push_url=push_url)
+                    remote_task_id = sent.get("id")
+                    self.a2a_push_receiver.record_remote_task_id(dispatch_id, remote_task_id)
+                    # The webhook route (a2a_demo_push -> resume_a2a_dispatch)
+                    # durably resumes the graph node the instant the push
+                    # lands, independent of this coroutine. Awaiting `future`
+                    # here is purely a same-process fast path so this call
+                    # can return promptly; it is never required for
+                    # correctness -- see the process-restart proof.
+                    final = await asyncio.wait_for(future, timeout=100)
+                    artifact_text = self._artifact_text(final)
+                finally:
+                    self.a2a_push_waiters.pop(dispatch_id, None)
+            else:  # synchronous: poll tasks/get until the task reaches a terminal state
+                sent = await client.send(agent, dispatch_text)
+                remote_task_id = sent.get("id")
+                current = await self._poll_until_terminal(client, agent, remote_task_id)
+                artifact_text = self._artifact_text(current)
+        self.a2a_dispatch_results[run_id] = {
+            "artifact_text": artifact_text, "remote_task_id": remote_task_id, "mode": mode_choice,
+        }
+        # For push mode this is a no-op by the time we reach it: the webhook
+        # route already resumed the node, so node_state is no longer WAITING.
+        if self.graph.node_state(run_id, node_id) == NodeState.WAITING:
+            event = self.graph.record_external_event(run_id, "a2a_task_completed", node_id,
+                                                      {"remote_task_id": remote_task_id, "mode": mode_choice})
+            self.graph.apply_patch(run_id, GraphPatch(resume=(node_id,), reason="remote A2A task completed"),
+                                   trigger_event=event.sequence)
+
+    async def resume_a2a_dispatch(self, dispatch_id: str, task_wire: dict[str, Any]) -> bool:
+        """Durably resume the graph node a push dispatch was registered
+        for. Called by the webhook route after it has already recorded
+        the delivery idempotently -- this method itself is safe to call
+        at most meaningfully once per dispatch, since the caller only
+        invokes it when `record_delivery` reports a genuinely new
+        delivery. Also resolves a live in-memory future as a same-process
+        fast path; never required for correctness."""
+        dispatch = self.a2a_push_receiver.dispatch_for(dispatch_id)
+        if dispatch is None:
+            return False
+        run_id, node_id = dispatch["run_id"], dispatch["node_id"]
+        future = self.a2a_push_waiters.get(dispatch_id)
+        if future and not future.done():
+            future.set_result(task_wire)
+        if self.graph.node_state(run_id, node_id) == NodeState.WAITING:
+            event = self.graph.record_external_event(run_id, "a2a_task_completed", node_id,
+                                                      {"remote_task_id": task_wire.get("id"), "mode": "push"})
+            self.graph.apply_patch(run_id, GraphPatch(resume=(node_id,), reason="durable push delivery resumed graph node"),
+                                   trigger_event=event.sequence)
+        return True
+
+    def recover_a2a_pushes(self) -> tuple[str, ...]:
+        """Resume every graph node whose durable push delivery already
+        arrived but was never applied -- including a delivery that arrived
+        entirely while this process was down. Cheap and idempotent by
+        construction (the WAITING check), so it is safe to call on every
+        S13Runtime construction rather than only from a special startup
+        path -- mirrors A2ADemoServer.start()'s own non-terminal recovery."""
+        recovered = []
+        for row in self.a2a_push_receiver.delivered_dispatches():
+            run_id, node_id = row["run_id"], row["node_id"]
+            try:
+                if self.graph.node_state(run_id, node_id) != NodeState.WAITING:
+                    continue
+            except KeyError:
+                continue  # run/node not present in this data dir -- nothing to recover
+            task_wire = json.loads(row["task_wire_json"])
+            event = self.graph.record_external_event(run_id, "a2a_task_completed", node_id,
+                                                      {"remote_task_id": task_wire.get("id"), "mode": "push"})
+            self.graph.apply_patch(run_id, GraphPatch(resume=(node_id,), reason="durable push delivery recovered at startup"),
+                                   trigger_event=event.sequence)
+            recovered.append(row["dispatch_id"])
+        return tuple(recovered)
+
+    async def _reconcile_a2a_dispatch(self, run_id: str, node_id: str, dispatch_id: str) -> None:
+        """The resume path for a push dispatch that already exists
+        durably -- this is what closes the blind-redispatch gap. Never
+        re-sends to the remote agent. If a delivery already arrived
+        (recover_a2a_pushes at construction time already resumed the
+        graph node in that case; this only needs to backfill
+        a2a_dispatch_results for the skill to read), use it directly.
+        Otherwise the remote task may simply still be in flight, or its
+        push may have been lost while this process was down -- poll its
+        last known remote_task_id directly rather than dispatching twice."""
+        delivery = self.a2a_push_receiver.delivery_for(dispatch_id)
+        if delivery is None:
+            dispatch = self.a2a_push_receiver.dispatch_for(dispatch_id)
+            remote_task_id = dispatch["remote_task_id"] if dispatch else None
+            if remote_task_id:
+                http, client = self._a2a_client()
+                async with http:
+                    agent = await client.discover(self.a2a_base_url)
+                    current = await self._poll_until_terminal(client, agent, remote_task_id)
+                if current.get("status", {}).get("state") in {"completed", "failed", "canceled"}:
+                    if self.a2a_push_receiver.record_delivery(dispatch_id, current, current["status"]["state"]):
+                        await self.resume_a2a_dispatch(dispatch_id, current)
+                    delivery = current
+        if delivery is not None:
+            self.a2a_dispatch_results[run_id] = {"artifact_text": self._artifact_text(delivery),
+                                                 "remote_task_id": delivery.get("id"), "mode": "push"}
 
     async def run(self, *, prompt: str | None, scope: MemoryScope | None, llm: TextLLM,
                   source_uri: str | None, source_author: str | None, run_id: str | None = None,
-                  resume: bool = False) -> dict[str, Any]:
+                  resume: bool = False, max_workers: int | None = None,
+                  a2a_mode: str | None = None, delegate_remote: bool = False) -> dict[str, Any]:
         run_id = run_id or f"run-{uuid.uuid4().hex[:12]}"
         if resume:
             context = self.graph.context(run_id)
             prompt = str(context["prompt"])
             scope = MemoryScope(**context["scope"])
             source_uri, source_author, inbound_id = context["source_uri"], context["source_author"], context.get("inbound_id")
+            delegate_remote = bool(context.get("delegate_remote", False))
         else:
             if prompt is None or scope is None or source_uri is None or source_author is None:
                 raise ValueError("new runs require prompt, scope, and source identity")
@@ -116,12 +341,21 @@ class S13Runtime:
                                               "project_id": scope.project_id, "user_id": scope.user_id,
                                               "agent_id": scope.agent_id, "run_id": scope.run_id},
                                               "source_uri": source_uri, "source_author": source_author,
-                                              "inbound_id": inbound_id})
+                                              "inbound_id": inbound_id, "delegate_remote": delegate_remote})
         assert prompt is not None and scope is not None and source_uri is not None and source_author is not None
         user_source = SourceRef(source_uri, source_author, excerpt=prompt)
 
         runtime = self
-        mode, initial_frontier = _work_intent(prompt)
+        if delegate_remote:
+            # Delegation is a routing decision the caller makes explicitly,
+            # not something inferred from words the prompt happens to
+            # contain — the same principle §8 already applies to provider
+            # selection applies here to local-vs-remote task placement.
+            mode = "a2a_remote_demo"
+            initial_frontier: list[TaskSpec] = [
+                TaskSpec("remote_specialist", "remote_specialist_dispatch", {"task_text": prompt})]
+        else:
+            mode, initial_frontier = _work_intent(prompt)
         explicit_memory = bool(re.search(
             r"\b(remember|save (?:this|that)|keep (?:this|that) in mind|correction:)\b", prompt, re.IGNORECASE
         ))
@@ -141,8 +375,14 @@ class S13Runtime:
                     first = list(initial_frontier)
                     if explicit_memory:
                         first.append(TaskSpec("remember", "remember_explicit_fact", {"text": prompt}))
-                    return GraphPatch(add=tuple(first),
+                    # The A2A demo node parks itself waiting the instant it's
+                    # added; a live coordinator step, not a worker, is what
+                    # resumes it once the real remote task completes.
+                    wait_ids = tuple(task.id for task in initial_frontier) if mode == "a2a_remote_demo" else ()
+                    return GraphPatch(add=tuple(first), wait=wait_ids,
                                       reason=f"first frontier selected for {mode}")
+                if mode == "a2a_remote_demo" and event.node_id == "remote_specialist" and event.kind == "task_succeeded":
+                    return self.answer_patch(graph, reason="remote specialist artifact received and validated")
                 if event.node_id == "index_file" and event.kind == "task_succeeded":
                     return GraphPatch(add=(TaskSpec("recall", "memory_recall", {"query": prompt}),),
                                       connect=(("index_file", "recall"),),
@@ -182,9 +422,46 @@ class S13Runtime:
                         return GraphPatch(add=(TaskSpec("distill", "distiller", {"query": prompt}, {"agent": "paper_distiller"}),),
                                           connect=(("recall", "distill"),),
                                           reason="retrieved paper evidence is ready for extraction")
+                    # An empty recall is itself an outcome worth reacting to —
+                    # but recall's vector search almost always returns *some*
+                    # nearest neighbour, so "no hits" is rare. What actually
+                    # happens is hits that are only ever this scope's own
+                    # prior conversation (kind=episode) — not real grounding
+                    # evidence, just past transcript. The generic fallback
+                    # mode has no other capability selected up front, so this
+                    # is the one place "nothing but old transcript" should
+                    # broaden to a live search instead of answering blind.
+                    hits = event.payload.get("hits", [])
+                    has_real_evidence = any(hit.get("kind") != "episode" for hit in hits)
+                    if mode == "memory" and not has_real_evidence and "search" not in graph.nodes:
+                        return GraphPatch(add=(TaskSpec("search", "web_search", {"query": prompt, "max_results": 3}),),
+                                          connect=(("recall", "search"),),
+                                          reason="local memory had no non-transcript evidence; broaden to a live web search")
                     return self.answer_patch(graph, reason="authorized retrieval completed")
+                if mode == "memory" and event.node_id == "search" and event.kind == "task_succeeded":
+                    return self.answer_patch(graph, reason="web search supplemented empty local recall")
                 if event.node_id == "distill" and mode != "structured_population":
                     return self.answer_patch(graph, reason="specialist synthesis completed")
+                if mode == "race_fetch" and event.node_id and event.node_id.startswith("fetch_"):
+                    # Every candidate URL started racing at run_started — that
+                    # part is an ordinary parallel frontier. What the plain
+                    # "fetch" mode above cannot express is what happens next:
+                    # whichever racer *first* returns real content wins, and
+                    # every sibling still pending or running is cancelled in
+                    # the very same patch, not left to finish and be ignored.
+                    won = event.kind == "task_succeeded" and bool((event.payload.get("text") or "").strip())
+                    if won and "answer" not in graph.nodes:
+                        losers = tuple(node_id for node_id, node in graph.nodes.items()
+                                       if node_id.startswith("fetch_") and node_id != event.node_id
+                                       and node["state"] in {"pending", "running"})
+                        return GraphPatch(add=(TaskSpec("answer", "answer_with_evidence", {"query": prompt}),),
+                                          connect=((event.node_id, "answer"),), cancel=losers,
+                                          reason=f"{event.node_id} won the fetch race with real content; "
+                                                 f"cancelling {len(losers)} still-racing siblings")
+                    racers = [node for node_id, node in graph.nodes.items() if node_id.startswith("fetch_")]
+                    if "answer" not in graph.nodes and all(node["state"] not in {"pending", "running"} for node in racers):
+                        return self.answer_patch(graph, reason="the race ended with no source returning usable content")
+                    return GraphPatch()
                 if event.node_id and event.node_id.startswith(("fetch_", "search_")):
                     work = [node for node_id, node in graph.nodes.items()
                             if node_id.startswith(("fetch_", "search_"))]
@@ -269,6 +546,12 @@ class S13Runtime:
                                      "sources": [result["source_uri"]], "kind": "index_report"})
                 elif node["skill"] in {"distiller", "coder_validator", "researcher", "retriever", "summariser", "formatter"} and result.get("text"):
                     evidence.append({"text": result["text"], "sources": [f"graph://{run_id}/{node_id}"], "kind": "role_output"})
+                elif node["skill"] == "remote_specialist_dispatch" and result.get("artifact_text"):
+                    # Returned as untrusted evidence, not a command: the remote
+                    # agent's own answer text, cited by its remote task id.
+                    evidence.append({"text": result["artifact_text"],
+                                     "sources": [f"a2a://{result.get('remote_task_id', 'remote')}"],
+                                     "kind": "remote_agent_artifact"})
                 elif node["skill"] == "create_reminder" and result.get("artifacts"):
                     evidence.append({"text": "Calendar reminders created: " + ", ".join(result["artifacts"]),
                                      "sources": result["artifacts"], "kind": "calendar_artifact"})
@@ -401,17 +684,50 @@ class S13Runtime:
             return {**hits, "text": result.get("text", ""), "provider": result.get("provider"),
                     "model": result.get("model"), "agent": "retriever"}
 
+        async def remote_specialist_dispatch(task: TaskSpec) -> dict[str, Any]:
+            # Only ever invoked after resume: the actual A2A round trip already
+            # happened in _dispatch_a2a_remote below, while this node was
+            # WAITING and therefore never in this executor's ready queue.
+            # Prefer the durable delivery record over the in-memory dict: a
+            # push-mode dispatch that was resumed by recover_a2a_pushes() at
+            # startup (this process never ran the original coroutine at all)
+            # only ever has its result there, never in a2a_dispatch_results.
+            dispatch_id = runtime.a2a_push_receiver.dispatch_id_for(run_id, task.id)
+            delivery = runtime.a2a_push_receiver.delivery_for(dispatch_id) if dispatch_id else None
+            if delivery is not None:
+                return {"artifact_text": runtime._artifact_text(delivery), "remote_task_id": delivery.get("id")}
+            return runtime.a2a_dispatch_results.pop(run_id, {"artifact_text": "", "remote_task_id": None})
+
         deterministic = DeterministicPlanner()
         planner: Any = deterministic
         if os.getenv("S13_PLANNER_LLM", "0").lower() in {"1", "true", "yes"}:
             planner = ConstrainedGraphPatchPlanner(llm, deterministic, goal=prompt)
         role_workers = {role: run_role for role in ("distiller", "summariser", "formatter", "coder_validator")}
-        report = await LiveGraphExecutor(self.graph, planner, {
+        skills = {
             "memory_recall": recall, "remember_explicit_fact": remember_explicit,
             "web_search": run_search, "fetch_url": run_fetch, "index_file": run_index,
             "list_directory": list_directory, "read_file": run_read_file, "create_reminder": create_reminder,
-            "answer_with_evidence": answer, "researcher": run_researcher, "retriever": run_retriever, **role_workers,
-        }, max_workers=int(os.getenv("S13_MAX_WORKERS", "4"))).run(run_id, resume=resume)
+            "answer_with_evidence": answer, "researcher": run_researcher, "retriever": run_retriever,
+            "remote_specialist_dispatch": remote_specialist_dispatch, **role_workers,
+        }
+        executor_workers = max_workers or int(os.getenv("S13_MAX_WORKERS", "4"))
+        report = await LiveGraphExecutor(self.graph, planner, skills,
+                                         max_workers=executor_workers).run(run_id, resume=resume)
+        if mode == "a2a_remote_demo" and "remote_specialist" in report.waiting:
+            existing_dispatch_id = self.a2a_push_receiver.dispatch_id_for(run_id, "remote_specialist")
+            if existing_dispatch_id:
+                # A dispatch already exists for this node -- this is a
+                # resume, not a fresh run (recover_a2a_pushes() at
+                # construction time may already have resumed it from a
+                # delivery that arrived while this process was down; if
+                # not, reconcile against the remote task directly). Never
+                # blindly re-send: that would duplicate real remote work.
+                await self._reconcile_a2a_dispatch(run_id, "remote_specialist", existing_dispatch_id)
+            else:
+                task_text = initial_frontier[0].input["task_text"]
+                await self._dispatch_a2a_remote(run_id, "remote_specialist", task_text, a2a_mode or "sync")
+            report = await LiveGraphExecutor(self.graph, planner, skills,
+                                             max_workers=executor_workers).run(run_id, resume=True)
         snapshot = self.graph.snapshot(run_id)
         answer = snapshot.nodes.get("answer", {}).get("result", {}) or snapshot.nodes.get("formatter", {}).get("result", {})
         answer_state = snapshot.nodes.get("answer", {}).get("state") or snapshot.nodes.get("formatter", {}).get("state")
