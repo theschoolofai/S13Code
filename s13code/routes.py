@@ -77,8 +77,13 @@ async def resume(run_id: str, request: Request):
 
 @router.post("/facts")
 async def fact(body: FactBody, request: Request):
-    return request.app.state.s13_runtime.remember_fact(text=body.text, scope=body.scope(), source_uri=body.source_uri,
-        source_author=body.source_author, principal=Principal("gateway", "gateway"), supersedes_id=body.supersedes_id)
+    async def llm_fn(p, s):
+        return await gateway_text_llm(request.app, p, s)
+    return await request.app.state.s13_runtime.remember_fact(
+        text=body.text, scope=body.scope(), source_uri=body.source_uri,
+        source_author=body.source_author, principal=Principal("gateway", "gateway"),
+        supersedes_id=body.supersedes_id, llm=llm_fn
+    )
 
 
 @router.post("/documents")

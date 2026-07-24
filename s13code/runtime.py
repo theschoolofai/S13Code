@@ -324,10 +324,18 @@ class S13Runtime:
                                  fact_text, re.I)
             if birthday:
                 fact_text = f"Mom's birthday is {birthday.group(1)}."
-            record = runtime.memory.write(MemoryRecord(
-                MemoryKind.FACT, scope, fact_text, [user_source],
-                Principal("gateway", "gateway"), metadata={"run_id": run_id, "promotion": "explicit_user_request"},
-            ))
+            res = await runtime.remember_fact(
+                text=fact_text, scope=scope, source_uri=source_uri,
+                source_author=source_author, principal=Principal("gateway", "gateway"),
+                llm=llm
+            )
+            record = runtime.memory.get(res["id"])
+            if record is None:
+                raise RuntimeError("failed to save fact")
+            record.metadata.update({"run_id": run_id, "promotion": "explicit_user_request"})
+            runtime.memory.db.execute("UPDATE records SET metadata_json=? WHERE id=?",
+                                      (json.dumps(record.metadata), record.id))
+            runtime.memory.db.commit()
             return {"fact": {"id": record.id, "kind": record.kind.value, "text": record.text,
                               "sources": [source.uri for source in record.sources]}}
 
@@ -425,8 +433,37 @@ class S13Runtime:
                 "edges": snapshot.edges}, "trace": {"planner": getattr(planner, "last_selection", {"mode": "deterministic"}),
                 "agents": trace}, "events": [event.__dict__ for event in self.graph.events(run_id)]}
 
-    def remember_fact(self, *, text: str, scope: MemoryScope, source_uri: str, source_author: str,
-                      principal: Principal, supersedes_id: str | None = None) -> dict[str, Any]:
+    async def remember_fact(self, *, text: str, scope: MemoryScope, source_uri: str, source_author: str,
+                            principal: Principal, supersedes_id: str | None = None,
+                            llm: TextLLM | None = None) -> dict[str, Any]:
+        if supersedes_id is None and llm is not None:
+            existing_facts = self.memory.get_active_facts(scope)
+            if existing_facts:
+                prompt_content = json.dumps({
+                    "new_fact": text,
+                    "existing_facts": [{"id": f.id, "text": f.text} for f in existing_facts]
+                })
+                system_instruction = (
+                    "You are a contradiction detector. Analyze the new fact against the list of existing facts. "
+                    "Identify if the new fact directly contradicts or updates an existing fact. "
+                    "If it contradicts/updates, reply ONLY with a JSON object: "
+                    "{\"contradicts\": true, \"contradicted_fact_id\": \"<id_of_contradicted_fact>\"}. "
+                    "If there is no contradiction, reply ONLY with: {\"contradicts\": false}. "
+                    "Do not add any explanation or markdown code block wrapper."
+                )
+                try:
+                    result = await llm(prompt_content, system_instruction)
+                    response_text = result.get("text", "").strip()
+                    cleaned = re.sub(r"^```(?:json)?\n", "", response_text)
+                    cleaned = re.sub(r"\n```$", "", cleaned).strip()
+                    data = json.loads(cleaned)
+                    if data.get("contradicts") and data.get("contradicted_fact_id"):
+                        resolved_id = data["contradicted_fact_id"]
+                        if any(f.id == resolved_id for f in existing_facts):
+                            supersedes_id = resolved_id
+                except Exception:
+                    pass
+
         record = self.memory.write(MemoryRecord(MemoryKind.FACT, scope, text,
                                    [SourceRef(source_uri, source_author, excerpt=text)], principal,
                                    supersedes_id=supersedes_id))
