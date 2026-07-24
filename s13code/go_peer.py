@@ -14,7 +14,7 @@ from typing import Any
 import httpx
 
 from s13code.core.a2a_adapter.client import A2AClient, DiscoveredAgent
-from s13code.core.a2a_adapter.trust import AgentCardTrustPolicy
+from s13code.core.a2a_adapter.trust import AgentCardTrustPolicy, KeyResolver, key_resolver_from_env
 
 _DELEGATE = re.compile(r"^\s*delegate\s+to\s+go\s+peer\s*:\s*(.*)$", re.IGNORECASE | re.DOTALL)
 
@@ -34,6 +34,7 @@ class GoPeerClient:
         http: httpx.AsyncClient | None = None,
         poll_interval: float = 0.05,
         require_signature: bool = False,
+        key_resolver: KeyResolver | None = None,
         accept_late_completions: bool = False,
     ) -> None:
         self.base_url = (base_url or os.getenv("S13_A2A_GO_PEER", "")).rstrip("/")
@@ -45,7 +46,7 @@ class GoPeerClient:
         self._owns_http = http is None
         self._cancelled: set[str] = set()
         self._trust = AgentCardTrustPolicy(
-            key_resolver=lambda _kid: None,
+            key_resolver=key_resolver or (lambda _kid: None),
             require_signature=require_signature,
         )
 
@@ -54,7 +55,8 @@ class GoPeerClient:
         base = os.getenv("S13_A2A_GO_PEER", "").strip()
         if not base:
             return None
-        return cls(base)
+        resolver, require_signature = key_resolver_from_env()
+        return cls(base, key_resolver=resolver, require_signature=require_signature)
 
     def mark_cancelled(self, task_id: str) -> None:
         self._cancelled.add(task_id)
