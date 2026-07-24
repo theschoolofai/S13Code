@@ -124,6 +124,79 @@ Add one subsection to this README in the same pull request. It must contain:
 
 Do not commit `.env`, credentials, personal memory, generated databases, unrestricted local paths, benchmark output containing private data, or provider responses containing secrets. Use synthetic identities in every proof.
 
+## Extension: signed Agent Card trust (verified outbound delegation)
+
+### 1. User-visible capability
+
+> S13 cryptographically verifies a peer's Agent Card against a trusted key before
+> delegating, rejecting tampered, unsigned, or untrusted-key cards — closing the
+> card-substitution attack where a forged card redirects delegated tasks.
+
+Threat model, precisely: this closes the **card-substitution / tampering MITM**,
+where an attacker serves or alters a card (e.g. rewrites the task `url`) to redirect
+S13's delegated tasks to itself. It authenticates *card integrity + agent identity*
+against a pre-shared key registry. It does **not** encrypt the task channel — that's
+TLS's job, a separate layer.
+
+### 2. Exact code path
+
+```python
+from s13code.core.a2a_adapter.trust import (
+    AgentCardTrustPolicy, CardTrustError, key_resolver_from_env, sign_card,
+)
+from s13code.core.a2a_adapter.client import A2AClient
+
+resolver, require_signature = key_resolver_from_env()  # reads S13_A2A_TRUSTED_KEYS
+trust = AgentCardTrustPolicy(key_resolver=resolver, require_signature=require_signature)
+client = A2AClient(http, trust)
+agent = await client.discover(peer_base_url)  # raises CardTrustError on any failure
+```
+
+`key_resolver_from_env()` parses `S13_A2A_TRUSTED_KEYS=kid=/path/to/pub.pem[,kid2=/path2]`
+(see `.env.example`); `require_signature` is `True` iff at least one key is
+configured, so verification is strictly opt-in and existing unsigned-card call
+sites are unaffected when the var is unset. Wiring this resolver into a specific
+outbound client is a separate follow-up — the enforcement hook itself,
+`A2AClient.discover()`, is already peer-agnostic.
+
+### 3. Graph and ordered event trace
+
+```text
+discover() → GET /.well-known/agent-card.json → trust.verify(card)
+  accept  → negotiate_interface() → DiscoveredAgent → message/send may proceed
+  reject  → CardTrustError raised → discover() aborts → message/send never sent
+```
+
+### 4–5. Final result, evidence, agents
+
+- Accept path: `discover()` returns a `DiscoveredAgent` with the negotiated JSONRPC
+  endpoint (`tests/test_a2a_signed_card_trust.py::test_valid_signed_card_discovers_and_negotiates`).
+- Reject paths: tampered, unsigned, or untrusted-kid cards all raise `CardTrustError`
+  before any interface negotiation; `test_rejected_discovery_means_no_task_is_ever_delegated`
+  proves a peer's `task_handler` is never invoked (server-side call count, not just a
+  caught exception) when the card fails verification.
+- No LLM/agent involved — this is a pure cryptographic path in `trust.py`/`client.py`.
+
+### 6. Adversarial failure and fix
+
+**Attack:** an attacker without S13's trusted signing key serves a forged card whose
+interface `url` points at their own endpoint (card-substitution).
+
+| Mode | Policy | Outcome |
+|---|---|---|
+| Before fix | `AgentCardTrustPolicy(key_resolver=lambda _: None, require_signature=False)` | forged (unsigned) card accepted; S13 would delegate to the attacker URL |
+| After fix | `key_resolver_from_env()` result + `require_signature=True` | `CardTrustError` raised; S13 refuses, `message/send` never sent |
+
+### 7. Reproduce from a fresh checkout
+
+```bash
+uv sync
+uv run pytest s13code/core/a2a_adapter/tests/test_trust_resolver.py -v
+uv run pytest tests/test_a2a_signed_card_trust.py -v
+uv run pytest -q
+uv run ruff check .
+```
+
 ## License
 
 MIT. See `LICENSE`.
