@@ -1,0 +1,158 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>S13Code — Run Console</title>
+<style>
+  :root {
+    color-scheme: light dark;
+    --bg: #f7f7f8; --panel: #ffffff; --border: #dcdde1; --text: #1c1e21;
+    --muted: #6b7280; --accent: #2563eb; --accent-hover: #1d4ed8;
+    --ok: #15803d; --err: #b91c1c; --mono: "SFMono-Regular", Consolas, Menlo, monospace;
+  }
+  @media (prefers-color-scheme: dark) {
+    :root { --bg:#111318; --panel:#181b21; --border:#2a2e37; --text:#e8e9ec;
+             --muted:#9aa1ad; --accent:#4f8cff; --accent-hover:#6ea0ff; }
+  }
+  * { box-sizing: border-box; }
+  body { margin: 0; padding: 2rem 1.25rem; background: var(--bg); color: var(--text);
+         font: 14px/1.5 -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif; }
+  main { max-width: 780px; margin: 0 auto; }
+  h1 { font-size: 1.25rem; margin: 0 0 .25rem; }
+  p.sub { color: var(--muted); margin: 0 0 1.5rem; }
+  .panel { background: var(--panel); border: 1px solid var(--border); border-radius: 10px;
+           padding: 1.25rem; margin-bottom: 1.25rem; }
+  label { display: block; font-size: .78rem; font-weight: 600; color: var(--muted);
+          text-transform: uppercase; letter-spacing: .03em; margin: 0 0 .3rem; }
+  .row { display: grid; grid-template-columns: 1fr 1fr 1fr; gap: .75rem; margin-bottom: .9rem; }
+  input, textarea, select { width: 100%; padding: .55rem .6rem; border-radius: 7px;
+    border: 1px solid var(--border); background: var(--bg); color: var(--text); font: inherit; }
+  textarea { min-height: 5.5rem; resize: vertical; font-family: var(--mono); font-size: .85rem; }
+  .field { margin-bottom: .9rem; }
+  .actions { display: flex; align-items: center; gap: .75rem; }
+  button { appearance: none; border: none; border-radius: 7px; padding: .6rem 1.1rem;
+    font: inherit; font-weight: 600; cursor: pointer; background: var(--accent); color: #fff; }
+  button:hover:not(:disabled) { background: var(--accent-hover); }
+  button:disabled { opacity: .6; cursor: not-allowed; }
+  button.secondary { background: transparent; color: var(--muted); border: 1px solid var(--border); }
+  .status { font-family: var(--mono); font-size: .82rem; color: var(--muted); }
+  .status.err { color: var(--err); }
+  .status.ok { color: var(--ok); }
+  pre#out { margin: 0; white-space: pre-wrap; word-break: break-word; font-family: var(--mono);
+    font-size: .82rem; background: var(--bg); border: 1px solid var(--border); border-radius: 7px;
+    padding: .8rem; max-height: 480px; overflow: auto; }
+  details summary { cursor: pointer; color: var(--muted); font-size: .82rem; margin-top: .5rem; }
+  code { background: var(--bg); border: 1px solid var(--border); border-radius: 4px; padding: .1rem .35rem; }
+</style>
+</head>
+<body>
+<main>
+  <h1>S13Code Run Console</h1>
+  <p class="sub">Posts to <code>/v1/agent/runs</code> on this same server — no separate API base needed.</p>
+
+  <div class="panel">
+    <div class="row">
+      <div class="field"><label for="tenant">Tenant ID</label><input id="tenant" value="course"></div>
+      <div class="field"><label for="project">Project ID</label><input id="project" value="papers"></div>
+      <div class="field"><label for="user">User ID</label><input id="user" value="student-01"></div>
+    </div>
+    <div class="field">
+      <label for="prompt">Prompt</label>
+      <textarea id="prompt">Index every .txt file under papers/. Confirm how many chunks were indexed in total.</textarea>
+    </div>
+    <div class="actions">
+      <button id="run">Run</button>
+      <button id="cancel" class="secondary" disabled>Cancel</button>
+      <span id="status" class="status"></span>
+    </div>
+  </div>
+
+  <div class="panel">
+    <label>Response</label>
+    <pre id="out">(nothing yet)</pre>
+  </div>
+
+  <details>
+    <summary>Usage notes</summary>
+    <p>
+      This calls <code>POST /v1/agent/runs</code> synchronously — the request does not return until the
+      whole run (indexing, chunking, retrieval) finishes. Local semantic chunking runs an LLM boundary
+      check per document block through Ollama, so on CPU this can take anywhere from several seconds to
+      a few minutes per file. The elapsed timer next to Run keeps counting the whole time; that's normal,
+      not a hang.
+    </p>
+    <p>
+      <strong>Cancel</strong> only aborts the browser's wait for a response — the run already in progress
+      on the server keeps executing (there's no server-side job cancellation endpoint).
+    </p>
+  </details>
+</main>
+
+<script>
+  const runBtn = document.getElementById('run');
+  const cancelBtn = document.getElementById('cancel');
+  const statusEl = document.getElementById('status');
+  const outEl = document.getElementById('out');
+  let controller = null, timerId = null, startedAt = 0;
+
+  function setStatus(text, cls) {
+    statusEl.textContent = text;
+    statusEl.className = 'status' + (cls ? ' ' + cls : '');
+  }
+
+  function tick() {
+    const secs = ((Date.now() - startedAt) / 1000).toFixed(1);
+    setStatus(`running… ${secs}s`);
+  }
+
+  runBtn.addEventListener('click', async () => {
+    const body = {
+      tenant_id: document.getElementById('tenant').value.trim(),
+      project_id: document.getElementById('project').value.trim() || null,
+      user_id: document.getElementById('user').value.trim() || null,
+      prompt: document.getElementById('prompt').value,
+    };
+    if (!body.tenant_id) { setStatus('tenant_id is required', 'err'); return; }
+    if (!body.prompt.trim()) { setStatus('prompt is required', 'err'); return; }
+
+    controller = new AbortController();
+    runBtn.disabled = true; cancelBtn.disabled = false;
+    outEl.textContent = '(waiting for response…)';
+    startedAt = Date.now();
+    tick();
+    timerId = setInterval(tick, 200);
+
+    try {
+      const res = await fetch('/v1/agent/runs', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(body),
+        signal: controller.signal,
+      });
+      const text = await res.text();
+      let pretty = text;
+      try { pretty = JSON.stringify(JSON.parse(text), null, 2); } catch (_) {}
+      outEl.textContent = pretty;
+      if (res.ok) {
+        setStatus(`done in ${((Date.now() - startedAt) / 1000).toFixed(1)}s — HTTP ${res.status}`, 'ok');
+      } else {
+        setStatus(`HTTP ${res.status}`, 'err');
+      }
+    } catch (err) {
+      if (err.name === 'AbortError') {
+        setStatus('cancelled client-side (server run may still be executing)', 'err');
+      } else {
+        outEl.textContent = String(err);
+        setStatus('network error — is the server running on this port?', 'err');
+      }
+    } finally {
+      clearInterval(timerId);
+      runBtn.disabled = false; cancelBtn.disabled = true; controller = null;
+    }
+  });
+
+  cancelBtn.addEventListener('click', () => { if (controller) controller.abort(); });
+</script>
+</body>
+</html>

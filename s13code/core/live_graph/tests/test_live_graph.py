@@ -3,6 +3,7 @@ import asyncio
 import pytest
 
 from s13code.core.live_graph import GraphPatch, GraphStore, LiveGraphExecutor, TaskSpec
+from s13code.core.live_graph.store import GraphMutationError
 
 
 class ScriptedPlanner:
@@ -171,6 +172,38 @@ async def test_planner_cancels_running_sibling(tmp_path):
     assert slow_cancelled.is_set()
     assert any(event.kind == "task_cancelled" and event.node_id == "obsolete"
                for event in store.events("cancel-running"))
+
+
+def test_record_outcome_rejects_a_result_for_an_already_cancelled_node(tmp_path):
+    """A speculative-race winner's patch cancels its sibling in the same
+    transaction the winner's own outcome is recorded in. If that sibling's
+    worker had *already* computed a real result — the exact same-tick race
+    the live executor's own `state == CANCELLED: continue` guard exists to
+    handle (core.py) — the store itself must independently refuse to let
+    that late result overwrite the cancelled node. This tests the
+    persistence-layer half of that guarantee directly, with no dependence
+    on asyncio scheduling order.
+    """
+    store = GraphStore(tmp_path / "graph.db")
+    store.start("race")
+    started = store.latest_event("race")
+    assert started is not None
+    store.apply_patch("race", GraphPatch(add=(TaskSpec("a", "worker"), TaskSpec("b", "worker"))),
+                      trigger_event=started.sequence)
+    store.mark_running("race", store.ready("race", limit=2))
+
+    # "a" finishes for real; in reaction, the planner cancels "b" — exactly
+    # what DeterministicPlanner's race_fetch branch does on a winning fetch.
+    won = store.record_outcome("race", "a", True, {"real_value": "A"})
+    store.apply_patch("race", GraphPatch(cancel=("b",), reason="a won the race"), trigger_event=won.sequence)
+    assert store.node_state("race", "b") == "cancelled"
+
+    # "b"'s worker had already produced a real value before the cancel
+    # landed. The store must refuse to record it, not silently accept it.
+    with pytest.raises(GraphMutationError):
+        store.record_outcome("race", "b", True, {"real_value": "B, computed too late"})
+    assert store.snapshot("race").nodes["b"]["result"] is None
+    assert not any(event.kind == "task_succeeded" and event.node_id == "b" for event in store.events("race"))
 
 
 @pytest.mark.asyncio

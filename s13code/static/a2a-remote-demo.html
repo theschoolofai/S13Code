@@ -1,0 +1,410 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>A remote agent joins the live graph — S13Code</title>
+<style>
+  :root {
+    color-scheme: light dark;
+    --bg: #f6f3ec; --panel: #ffffff; --border: #e1dbcc; --text: #201d16;
+    --muted: #7a7362; --accent: #2563eb; --accent-hover: #1d4ed8;
+    --ok-bg: #eaf5ec; --ok-border: #bfe0c4; --ok-text: #1c6b30;
+    --err: #b91c1c; --trace-bg: #16181d; --trace-text: #d7dae0; --trace-dim: #7d8593;
+    --serif: Georgia, "Iowan Old Style", "Times New Roman", serif;
+    --mono: "SFMono-Regular", Consolas, Menlo, monospace;
+  }
+  @media (prefers-color-scheme: dark) {
+    :root { --bg:#14151a; --panel:#1b1d24; --border:#2c2f38; --text:#e8e9ec;
+             --muted:#9aa1ad; --accent:#4f8cff; --accent-hover:#6ea0ff;
+             --ok-bg:#0f2417; --ok-border:#1e4a2d; --ok-text:#5fcc7c;
+             --trace-bg:#0b0c0f; --trace-text:#cfd3da; --trace-dim:#5e6673; }
+  }
+  * { box-sizing: border-box; }
+  body { margin: 0; padding: 2.5rem 1.25rem; background: var(--bg); color: var(--text);
+         font: 14px/1.55 -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif; }
+  main { max-width: 900px; margin: 0 auto; }
+  .eyebrow { font-family: var(--mono); font-size: .72rem; letter-spacing: .09em;
+             color: var(--muted); text-transform: uppercase; margin: 0 0 .6rem; }
+  h1 { font-family: var(--serif); font-size: 1.7rem; font-weight: 600; margin: 0 0 .5rem; }
+  p.sub { font-family: var(--serif); font-style: italic; color: var(--muted);
+          font-size: 1rem; margin: 0 0 1.5rem; max-width: 68ch; }
+  .panel { background: var(--panel); border: 1px solid var(--border); border-radius: 12px;
+           padding: 1.1rem 1.25rem; margin-bottom: 1.1rem; }
+  .prompt-line { font-family: var(--mono); font-size: .85rem; }
+  .prompt-line .tag { color: var(--muted); text-transform: uppercase; font-size: .72rem;
+                       letter-spacing: .05em; display: block; margin-bottom: .45rem; }
+  textarea#promptInput { width: 100%; min-height: 2.8rem; resize: vertical; font: inherit;
+    font-family: var(--mono); font-size: .85rem; padding: .5rem .6rem; border-radius: 7px;
+    border: 1px solid var(--border); background: var(--bg); color: var(--text); }
+  .prompt-hint { font-size: .74rem; color: var(--muted); margin: .5rem 0 0; }
+
+  .controls { display: flex; align-items: center; gap: 1rem; flex-wrap: wrap; }
+  .tabs { display: flex; gap: .4rem; }
+  .tab { font-family: var(--mono); font-size: .8rem; font-weight: 600; padding: .5rem .85rem;
+         border-radius: 7px; border: 1px solid var(--border); background: var(--bg);
+         color: var(--muted); cursor: pointer; }
+  .tab.active { background: var(--accent); color: #fff; border-color: var(--accent); }
+  button { appearance: none; border: none; border-radius: 7px; padding: .55rem 1rem;
+    font: inherit; font-size: .85rem; font-weight: 600; cursor: pointer;
+    background: var(--accent); color: #fff; }
+  button:hover:not(:disabled) { background: var(--accent-hover); }
+  button:disabled { opacity: .55; cursor: not-allowed; }
+  button.secondary { background: transparent; color: var(--muted); border: 1px solid var(--border); }
+  .status { font-family: var(--mono); font-size: .78rem; color: var(--muted); }
+  .status.err { color: var(--err); }
+  .status.ok { color: var(--ok-text); }
+  label.inert { display: flex; align-items: center; gap: .4rem; font-size: .78rem;
+                color: var(--muted); cursor: help; }
+  label.inert input { accent-color: var(--muted); }
+
+  .mode-desc { font-family: var(--serif); font-style: italic; color: var(--muted);
+               font-size: .88rem; margin: .7rem 0 0; }
+
+  .stage { display: grid; grid-template-columns: 1fr 90px 1fr; align-items: stretch; gap: 0; }
+  .half { border: 1px solid var(--border); border-radius: 10px; padding: 1rem;
+          display: flex; flex-direction: column; gap: .7rem; background: var(--bg); }
+  .half-label { font-family: var(--mono); font-size: .7rem; letter-spacing: .07em;
+                text-transform: uppercase; color: var(--muted); }
+  .node { border: 1.5px solid var(--border); border-radius: 8px; padding: .6rem .75rem;
+          background: var(--panel); }
+  .node .name { font-family: var(--mono); font-weight: 700; font-size: .85rem; }
+  .node .state { font-size: .72rem; color: var(--muted); margin-top: .15rem; }
+  .node.pending { opacity: .55; }
+  .node.running { border-color: var(--accent); }
+  .node.running .state { color: var(--accent); }
+  .node.succeeded { border-color: var(--ok-border); background: var(--ok-bg); }
+  .node.succeeded .state { color: var(--ok-text); }
+  .node.failed { border-color: var(--err); }
+  .node.failed .state { color: var(--err); }
+  .node.waiting { border-style: dashed; }
+  .edge { align-self: center; font-family: var(--mono); font-size: .7rem; color: var(--muted); }
+  .connector { display: flex; flex-direction: column; align-items: center; justify-content: center;
+               gap: .4rem; padding: .5rem .25rem; min-width: 0; }
+  .connector .label { font-family: var(--mono); font-size: .62rem; color: var(--accent); font-weight: 700;
+                       text-align: center; line-height: 1.25; word-break: break-word; max-width: 100%; }
+  .connector .line { width: 100%; height: 2px; background: var(--border); position: relative; }
+  .connector .line.active { background: var(--accent); }
+  .connector .line.active::after { content: ''; position: absolute; top: -2px; left: 0; width: 8px; height: 6px;
+    background: var(--accent); border-radius: 50%; animation: travel 1s linear infinite; }
+  @keyframes travel { from { left: -4px; } to { left: calc(100% - 4px); } }
+
+  .callout { padding: .85rem 1rem; font-size: .85rem; border-radius: 9px; margin-bottom: 1.1rem; }
+  .callout.info { background: var(--ok-bg); border: 1px solid var(--ok-border); color: var(--ok-text); }
+  .callout.neutral { background: var(--panel); border: 1px solid var(--border); color: var(--muted); font-style: italic; }
+  .callout .label { display: block; font-family: var(--mono); font-size: .7rem; text-transform: uppercase;
+                     letter-spacing: .05em; font-weight: 700; margin-bottom: .3rem; }
+
+  pre#trace { margin: 0; white-space: pre-wrap; word-break: break-word; font-family: var(--mono);
+    font-size: .8rem; background: var(--trace-bg); color: var(--trace-text); border-radius: 9px;
+    padding: .9rem 1rem; max-height: 260px; overflow: auto; }
+  pre#trace .dim { color: var(--trace-dim); }
+  pre#trace .go { color: #6fd18c; }
+  pre#trace .ext { color: #e0b95f; }
+
+  .footnote { font-size: .8rem; color: var(--muted); display: flex; align-items: baseline;
+              justify-content: space-between; gap: 1rem; flex-wrap: wrap; }
+  .footnote .badge { font-family: var(--mono); font-size: .74rem; background: var(--panel);
+                      border: 1px solid var(--border); border-radius: 5px; padding: .15rem .5rem;
+                      color: var(--text); white-space: nowrap; }
+  details summary { cursor: pointer; color: var(--muted); font-size: .8rem; margin-top: .25rem; }
+</style>
+</head>
+<body>
+<main>
+  <p class="eyebrow">Session 13 · A2A · remote task lifecycle</p>
+  <h1>A remote agent joins the live graph</h1>
+  <p class="sub">A local node parks in <em>waiting</em> and releases its worker while a durable
+    remote A2A task runs; then an external event resumes exactly that node.</p>
+
+  <div class="panel prompt-line">
+    <span class="tag">prompt ›</span>
+    <textarea id="promptInput">Explain in two lines why an agent card is not permission to access local memory.</textarea>
+    <p class="prompt-hint">Any prompt works — delegation is a routing decision made explicitly below,
+      not something inferred from words in the text. The same principle §8 documents for provider
+      selection ("infrastructure, not a prompt choice") applies here to local-vs-remote placement.</p>
+  </div>
+
+  <div class="panel controls">
+    <label class="inert" style="cursor:pointer;" title="When on, this run's first task is parked WAITING immediately and dispatched to this server's own A2A endpoint as a genuinely separate, independently-scoped remote task. When off, the prompt runs through the ordinary local planner instead.">
+      <input type="checkbox" id="delegateToggle" checked> Delegate to remote agent
+    </label>
+    <div class="tabs" id="modeTabs">
+      <button type="button" class="tab active" data-mode="sync">Synchronous</button>
+      <button type="button" class="tab" data-mode="sse">Streaming SSE</button>
+      <button type="button" class="tab" data-mode="push">Async push</button>
+    </div>
+    <button id="run">Run</button>
+    <button id="reset" class="secondary">Reset</button>
+    <label class="inert" title="Deliberately never wired up: handing a memory read/write handle to a remote agent is exactly the local-memory authority an Agent Card must not grant. Left in the UI, unchecked and inert, to keep that boundary visible rather than quietly omitted.">
+      <input type="checkbox" disabled> Send a local memory handle
+    </label>
+    <span id="status" class="status"></span>
+  </div>
+  <p class="mode-desc" id="modeDesc"></p>
+
+  <div class="panel">
+    <div class="stage">
+      <div class="half" id="localPanel">
+        <div class="half-label">Local graph</div>
+        <div class="node pending" id="node-remote_specialist">
+          <div class="name">remote_specialist</div>
+          <div class="state">not yet dispatched</div>
+        </div>
+        <div class="edge">↓</div>
+        <div class="node pending" id="node-answer">
+          <div class="name">answer</div>
+          <div class="state">pending</div>
+        </div>
+      </div>
+      <div class="connector">
+        <div class="label" id="connectorLabel">A2A · JSON-RPC</div>
+        <div class="line" id="connectorLine"></div>
+      </div>
+      <div class="half" id="remotePanel">
+        <div class="half-label">Remote A2A server</div>
+        <div class="node pending" id="node-remoteTask">
+          <div class="name">task —</div>
+          <div class="state">not started</div>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <div class="callout info">
+    The parked node resumes, consumes the validated artifact, and succeeds. Only then does
+    <strong>answer</strong> earn its place, and the graph finishes. The artifact returned as
+    untrusted evidence, not as a command.
+  </div>
+
+  <div class="panel callout info" id="artifactPanel" style="display:none; margin-bottom:1.1rem;">
+    <span class="label">Returned artifact · remote provenance</span>
+    <div id="artifactText" style="margin-bottom:.5rem;"></div>
+    An Agent Card advertises capabilities and transports; it grants no local-memory authority.
+    The coordinator must send only explicitly authorized task context and validate the returned artifact.
+  </div>
+
+  <div class="panel" id="answerPanel" style="display:none;">
+    <label style="display:block; font-size:.72rem; text-transform:uppercase; letter-spacing:.05em; color:var(--muted); margin-bottom:.5rem;">Answer</label>
+    <div id="answerText" style="font-size:.9rem; white-space:pre-wrap;"></div>
+  </div>
+
+  <div class="panel">
+    <pre id="trace">(nothing run yet — press "Run")</pre>
+  </div>
+
+  <div class="callout neutral">Only an explicitly assembled task context crosses the boundary.</div>
+
+  <div class="panel footnote">
+    <span id="finalLine">The external outcome resumed one exact durable node.</span>
+    <span class="badge" id="modeBadge">sync</span>
+  </div>
+
+  <details>
+    <summary>Usage notes</summary>
+    <p>
+      This calls the same <code>POST /v1/agent/runs</code> endpoint as the other demos, with an
+      <code>a2a_mode</code> field (<code>sync</code>/<code>sse</code>/<code>push</code>). Real
+      backend, not scripted: the local node genuinely goes <code>WAITING</code>
+      (<code>store.py</code>'s state machine), the coordinator dispatches through this same
+      server's own A2A endpoint via the official <code>a2a-sdk</code> client under JSON-RPC (this
+      demo uses the JSON-RPC binding, not gRPC — both exist on this server, but JSON-RPC is what
+      exposes distinct synchronous/SSE/push call shapes cleanly), the remote task is a second,
+      independently-scoped live-graph run under a fixed non-privileged
+      <code>MemoryScope("a2a","inbound","remote-agent","s13code")</code>, and the resume is a real
+      <code>GraphPatch(resume=...)</code> triggered by a real external event. Because two full LLM
+      calls are involved (the remote answer, then the local answer citing it), a run can take
+      anywhere from a few seconds to well over a minute depending on provider latency — that's
+      real variance, not a stuck request.
+    </p>
+  </details>
+</main>
+
+<script>
+  const promptInput = document.getElementById('promptInput');
+  const tabs = Array.from(document.querySelectorAll('.tab'));
+  const runBtn = document.getElementById('run');
+  const resetBtn = document.getElementById('reset');
+  const statusEl = document.getElementById('status');
+  const traceEl = document.getElementById('trace');
+  const modeDesc = document.getElementById('modeDesc');
+  const modeBadge = document.getElementById('modeBadge');
+  const connectorLabel = document.getElementById('connectorLabel');
+  const connectorLine = document.getElementById('connectorLine');
+  const artifactPanel = document.getElementById('artifactPanel');
+  const artifactText = document.getElementById('artifactText');
+  const answerPanel = document.getElementById('answerPanel');
+  const answerText = document.getElementById('answerText');
+  const finalLine = document.getElementById('finalLine');
+  const delegateToggle = document.getElementById('delegateToggle');
+  const modeTabs = document.getElementById('modeTabs');
+
+  function syncDelegateState() {
+    modeTabs.style.opacity = delegateToggle.checked ? '1' : '.45';
+    modeTabs.style.pointerEvents = delegateToggle.checked ? 'auto' : 'none';
+  }
+  delegateToggle.addEventListener('change', syncDelegateState);
+  syncDelegateState();
+
+  const MODE_DESC = {
+    sync: 'Synchronous: one request returns the current task and response. One network round trip carries the whole exchange, polled until the task reaches a terminal state.',
+    sse: 'Streaming SSE: the server keeps one HTTP connection open and emits task status updates as they happen — one-way, server-to-client, over ordinary HTTP.',
+    push: 'Async push: the coordinator registers a webhook and releases the connection entirely. The remote server calls back, signed, when the task completes.',
+  };
+  let mode = 'sync';
+  function setMode(next) {
+    mode = next;
+    tabs.forEach(t => t.classList.toggle('active', t.dataset.mode === mode));
+    modeDesc.textContent = MODE_DESC[mode];
+    modeBadge.textContent = mode;
+  }
+  tabs.forEach(t => t.addEventListener('click', () => setMode(t.dataset.mode)));
+  setMode('sync');
+
+  function setStatus(text, cls) {
+    statusEl.textContent = text;
+    statusEl.className = 'status' + (cls ? ' ' + cls : '');
+  }
+
+  function setNode(id, state, label) {
+    const el = document.getElementById(id);
+    if (!el) return; // this run's graph didn't include this node (e.g. delegation was off)
+    el.className = 'node ' + state;
+    if (label) el.querySelector('.state').textContent = label;
+  }
+
+  function resetStage() {
+    setNode('node-remote_specialist', 'pending', 'not yet dispatched');
+    setNode('node-answer', 'pending', 'pending');
+    setNode('node-remoteTask', 'pending', 'not started');
+    document.querySelector('#node-remoteTask .name').textContent = 'task —';
+    connectorLine.classList.remove('active');
+    artifactPanel.style.display = 'none';
+    answerPanel.style.display = 'none';
+    answerText.textContent = '';
+  }
+
+  function traceLine(html) {
+    const atBottom = traceEl.scrollTop + traceEl.clientHeight >= traceEl.scrollHeight - 4;
+    traceEl.innerHTML += (traceEl.dataset.started ? '\n' : '') + html;
+    traceEl.dataset.started = '1';
+    if (atBottom) traceEl.scrollTop = traceEl.scrollHeight;
+  }
+  function sleep(ms) { return new Promise(r => setTimeout(r, ms)); }
+
+  async function replay(result) {
+    traceEl.textContent = '';
+    delete traceEl.dataset.started;
+    resetStage();
+    const delegated = !!result.graph.nodes.remote_specialist;
+    connectorLine.classList.toggle('active', delegated);
+    connectorLabel.textContent = delegated ? `A2A · JSON-RPC (${mode})` : 'not delegated';
+    if (!delegated) {
+      setNode('node-remoteTask', 'pending', 'not delegated this run');
+      setNode('node-remote_specialist', 'pending', 'not part of this run');
+    }
+
+    const remoteNode = result.graph.nodes.remote_specialist || {};
+    const remoteTaskId = (remoteNode.result || {}).remote_task_id;
+
+    for (const event of result.events) {
+      const kind = event.kind;
+      if (kind === 'run_started') {
+        traceLine(`<span class="dim">run_started</span>`);
+      } else if (kind === 'graph_patched' && event.payload && event.payload.wait && event.payload.wait.length) {
+        setNode('node-remote_specialist', 'waiting', 'waiting — worker released');
+        traceLine(`<span class="dim">GraphPatch(wait=[${event.payload.wait.join(', ')}]) — ${event.payload.reason || ''}</span>`);
+        setNode('node-remoteTask', 'running', 'submitted');
+        document.querySelector('#node-remoteTask .name').textContent = `task ${(remoteTaskId || '').slice(0, 8) || '…'}`;
+      } else if (kind === 'a2a_task_completed') {
+        traceLine(`<span class="ext">external event arrives · GetTask ${(event.payload.remote_task_id || '').slice(0, 8)} → task: completed</span>`);
+        setNode('node-remoteTask', 'succeeded', 'completed');
+      } else if (kind === 'graph_patched' && event.payload && event.payload.resume && event.payload.resume.length) {
+        traceLine(`<span class="dim">GraphPatch(resume=[${event.payload.resume.join(', ')}]) — ${event.payload.reason || ''}</span>`);
+      } else if (kind === 'run_resumed') {
+        traceLine(`<span class="dim">run_resumed</span>`);
+      } else if (kind === 'task_started') {
+        setNode(`node-${event.node_id}`, 'running', 'running');
+        traceLine(`task_started: ${event.node_id}`);
+      } else if (kind === 'task_succeeded' || kind === 'task_failed') {
+        const ok = kind === 'task_succeeded';
+        setNode(`node-${event.node_id}`, ok ? 'succeeded' : 'failed', ok ? 'succeeded' : 'failed');
+        traceLine(`<span class="${ok ? 'go' : ''}">${kind}: ${event.node_id}</span>`);
+      }
+      await sleep(70);
+    }
+    connectorLine.classList.remove('active');
+    if (remoteNode.result && remoteNode.result.artifact_text) {
+      artifactText.textContent = remoteNode.result.artifact_text;
+      artifactPanel.style.display = 'block';
+    }
+    if (result.graph.finished) {
+      traceLine(`<span class="go">task_succeeded: answer · graph: finished</span>`);
+    }
+    if (result.answer) {
+      answerText.textContent = result.answer;
+      answerPanel.style.display = 'block';
+    } else if (result.status !== 'completed') {
+      const answerNode = result.graph.nodes.answer || {};
+      const failure = (answerNode.result || {}).error;
+      answerText.textContent = failure ? `(answer step failed: ${failure})` : '(no answer text returned)';
+      answerPanel.style.display = 'block';
+    }
+    finalLine.textContent = result.status === 'completed'
+      ? 'The external outcome resumed one exact durable node.'
+      : `Run ended with status: ${result.status}`;
+  }
+
+  function logTestResult(prompt, status, trace, answer) {
+    // Fire-and-forget: appends this run to data/testresult/trace.txt on the
+    // server. Never blocks or fails the UI if logging itself has a problem.
+    fetch('/v1/a2a-demo/testresult-log', {
+      method: 'POST', headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ prompt, status, trace, answer }),
+    }).catch(() => {});
+  }
+
+  runBtn.addEventListener('click', async () => {
+    const prompt = promptInput.value.trim();
+    if (!prompt) { setStatus('prompt is required', 'err'); return; }
+    runBtn.disabled = true; resetBtn.disabled = true;
+    resetStage();
+    traceEl.textContent = 'running… (a real A2A round trip; can take a while under slow provider latency)';
+    setStatus('running…');
+    const startedAt = Date.now();
+    try {
+      const res = await fetch('/v1/agent/runs', {
+        method: 'POST', headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          tenant_id: 'demo', project_id: 'a2a-remote-demo', user_id: 'demo-user', prompt,
+          a2a_mode: mode, delegate_remote: delegateToggle.checked,
+        }),
+      });
+      const result = await res.json();
+      if (!res.ok) {
+        traceEl.textContent = JSON.stringify(result, null, 2);
+        setStatus(`HTTP ${res.status}`, 'err');
+        return;
+      }
+      await replay(result);
+      setStatus(`done in ${((Date.now() - startedAt) / 1000).toFixed(1)}s — status ${result.status}`, result.status === 'completed' ? 'ok' : 'err');
+      logTestResult(prompt, result.status, traceEl.innerText, answerText.textContent);
+    } catch (err) {
+      traceEl.textContent = String(err);
+      setStatus('network error — is the S13Code server running on this port?', 'err');
+    } finally {
+      runBtn.disabled = false; resetBtn.disabled = false;
+    }
+  });
+
+  resetBtn.addEventListener('click', () => {
+    resetStage();
+    traceEl.textContent = '(nothing run yet — press "Run")';
+    setStatus('');
+    finalLine.textContent = 'The external outcome resumed one exact durable node.';
+  });
+
+  resetStage();
+</script>
+</body>
+</html>

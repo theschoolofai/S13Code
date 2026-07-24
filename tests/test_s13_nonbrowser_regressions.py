@@ -84,6 +84,28 @@ def test_population_prompt_launches_independent_city_searches_together(app_clien
     assert starts[:3] == ["search_1", "search_2", "search_3"]
 
 
+def test_population_prompt_with_city_list_before_keyword_still_fans_out(app_client, monkeypatch):
+    # "For X, Y, and Z, find ... population(s) ..." states the city list before
+    # the word "population", unlike "populations of X, Y, Z" — this phrasing
+    # must still be recognized instead of falling back to a single blind
+    # web search over the whole prompt.
+    app_client.app.state.s13_runtime.memory.embedder = DeterministicEmbedder(128)
+    async def answer(_app, prompt, _system):
+        return {"text": "structured result", "provider": "fake", "model": "fake"}
+    monkeypatch.setattr(agent_route, "gateway_text_llm", answer)
+
+    async def search(query, max_results=3):
+        return {"query": query, "hits": [{"title": query, "url": "https://population.test", "snippet": "population evidence"}]}
+    monkeypatch.setattr(runtime_module, "web_search", search)
+
+    result = app_client.post("/v1/agent/runs", json={"tenant_id": "t", "project_id": "p",
+        "prompt": "For Lagos, Cairo, and Kinshasa, find current populations and growth rates "
+                  "and tell me which is growing fastest."}).json()
+    assert result["events"][1]["payload"]["add"] == ["search_1", "search_2", "search_3"]
+    assert result["graph"]["nodes"]["distill"]["state"] == "succeeded"
+    assert result["graph"]["nodes"]["validate"]["state"] == "succeeded"
+
+
 def test_birthday_creates_two_real_calendar_artifacts(app_client, monkeypatch):
     app_client.app.state.s13_runtime.memory.embedder = DeterministicEmbedder(128)
     _fake_answer(monkeypatch)
