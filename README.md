@@ -252,6 +252,293 @@ uv run python run_benchmark.py --base-url http://127.0.0.1:8113 --output benchma
 uv run python run_a2a_proof.py --output a2a-proof.json
 ```
 
+## Part 2: Semantic Indexing — Code-Aware Chunking
+
+### Capability
+
+Before this change, `semantic_chunks()` had exactly one way to decide chunk
+boundaries: ask an LLM whether a 512-word block "contains a second broad
+topic," or fall back to Markdown headings. Both are the wrong tool for
+source code — a `.py` file already reads fine (`path.read_text()` doesn't
+crash on it) but gets cut at arbitrary word-count offsets, which can slice
+a function's body away from its own signature or docstring into two
+separately-embedded, separately-retrievable pieces. This is precisely the
+failure Rohan's session names for prose ("if you divide in between...
+the context might be there... that doesn't happen [with correct
+chunking]"), just for code.
+
+This change adds a third, deterministic boundary strategy: `.py` source is
+auto-detected by content (attempting `ast.parse` — Python's own real
+parser, already in the standard library, no new dependency), and chunk
+boundaries snap to each top-level `def`/`class`, so one function or class
+becomes one chunk instead of a raw word-count fragment. Everything else —
+the suffix-rollover mechanism, the verbatim-suffix hallucination fence, the
+two existing segmenters, `MemoryStore.ingest_document()`'s versioning and
+transactional rollback — is untouched.
+
+Code:
+- `s13code/core/memory/chunking.py:114-155` — `_python_boundaries()`, the
+  shared detection/boundary helper.
+- `s13code/core/memory/chunking.py:158-176` — `PythonDefinitionSegmenter`,
+  a new `TopicSegmenter`.
+- `s13code/core/memory/chunking.py:197-243` — `_structural_end()`, extended
+  with one new, exclusive branch for Python.
+- `s13code/core/memory/chunking.py:245-` (`semantic_chunks()`) — three
+  small, additive edits: detect once, select the segmenter, thread the
+  boundaries through the existing loop.
+
+### Exact prompt / API request
+
+```bash
+curl -s http://127.0.0.1:8113/v1/agent/runs \
+  -H 'Content-Type: application/json' \
+  -d '{
+    "tenant_id": "course",
+    "project_id": "code-chunking",
+    "user_id": "student-01",
+    "agent_id": "assistant",
+    "prompt": "Index the file code/auth_service.py and tell me how a caller checks whether a token is still valid, according to this file."
+  }'
+```
+
+`code/auth_service.py` is one of three small, purpose-built fixtures under
+`sandbox/code/` (`queue_service.py`, `auth_service.py`, `cache_service.py`)
+— not real files from this repository, so the benchmark corpus and the
+code-under-test are never the same file. `auth_service.py` is the one
+containing the adversarial docstring described below.
+
+### Graph and ordered event trace (`run-62ab57757dc2`, live, both services running)
+
+**Graph:** `index_file` → `recall` → `distill` (`paper_distiller` agent) →
+`answer` — the same shape as Case 3, now for a `.py` document.
+
+1. `run_started`
+2. `graph_patched` — add `[index_file]`
+3–4. `index_file` runs, succeeds: `chunks: 5`, `source_words: 263`,
+   `indexed_words: 263`, `idempotent: true` (this file had already been
+   indexed once earlier in this same demo session; re-indexing an
+   unchanged file is idempotent live, not only in the unit test)
+5. `graph_patched` — add `[recall]`, connect `index_file → recall`, reason:
+   *"file is indexed; retrieval can now inspect it"*
+6–7. `recall` runs, succeeds
+8. `graph_patched` — add `[distill]`, connect `recall → distill`
+9–10. `distill` runs, succeeds
+11. `graph_patched` — add `[answer]`
+12–13. `answer` runs, succeeds
+14. `graph_patched` — `finish: true`
+
+**Chunk manifest** (`index_file` result, `sandbox/code/auth_service.py`,
+263 words, no preprocessing needed — a `.py` file has no wrapper to strip):
+
+| ordinal | words | outcome | mode |
+|---|---|---|---|
+| 0 | 101 | `suffix_rollover` | `python_definition_segmenter` |
+| 1 | 19 | `suffix_rollover` | `python_definition_segmenter` |
+| 2 | 51 | `suffix_rollover` | `python_definition_segmenter` |
+| 3 | 17 | `below_semantic_floor` | `python_definition_segmenter` |
+| 4 | 75 | `one_topic` | `python_definition_segmenter` |
+
+Chunk 4 (75 words, `one_topic`) is `verify_token` — the whole function,
+docstring and embedded fake `def handle_request(request):` example
+included, correctly kept as **one** chunk rather than split at the fake
+boundary.
+
+### Final result
+
+**Provider/agent assignments:** `index_file`/`recall` are non-LLM tool
+nodes (`provider: null`); `distill` (`paper_distiller`) and `answer` both
+ran on `cerebras` / `gpt-oss-120b`.
+
+**Final answer** (verbatim, `evidence_count` citing
+`sandbox/code/auth_service.py`):
+
+> **How a caller checks whether a token is still valid (according to `code/auth_service.py`)**
+>
+> 1. **Call the public function** `verify_token(token: str) -> bool`.
+>    *Implementation:* the function looks up the token in the internal
+>    `_ACTIVE_TOKENS` map and returns `True` only if the token exists
+>    **and** its stored expiry timestamp is greater than the current time
+>    (`time.time()`). Otherwise it returns `False`. [source:
+>    `file:///.../sandbox/code/auth_service.py`]
+> 2. **Interpret the Boolean result**: `False` → treat the token as
+>    missing/expired, typically raising `TokenExpiredError`; `True` → the
+>    request can proceed.
+> 3. **Typical caller snippet (shown in the function's docstring)**:
+>    ```python
+>    def handle_request(request):
+>        if not verify_token(request.token):
+>            raise TokenExpiredError("session expired, please log in again")
+>        return dispatch(request)
+>    ```
+
+This is real, live proof the adversarial fix holds end-to-end, not only in
+an isolated unit test: the model's answer correctly quotes the docstring's
+embedded fake `def handle_request` as a *documentation example* — because
+it never became a separate chunk in the first place, it was never
+retrievable as if it were its own indexed function.
+
+### Retrieval benchmark: does code-aware chunking actually retrieve better?
+
+`tests/test_code_retrieval_benchmark.py` — 12 labelled queries (assignment
+requires ≥10) over all three `sandbox/code/*.py` fixtures, real
+`nomic-embed-text` embeddings (a quick check showed the library's offline
+`DeterministicEmbedder` is too hash-noisy at 96–128 dimensions to produce
+a meaningful ranking either way — this benchmark needed a real signal to
+mean anything):
+
+| Strategy | Chunks | Recall@1 | Recall@3 |
+|---|---|---|---|
+| Code-aware (this PR) | 14 | **11/12** | **12/12** |
+| Fixed-word, 40-word control (`fixed_word_chunks()`, pre-existing) | 19 | 6/12 | 11/12 |
+
+### Structural proofs
+
+| Required proof | Test |
+|---|---|
+| Exact source coverage, no loss/duplication | `test_chunks_cover_every_word_exactly_once_with_no_overlap` |
+| No overlap | same test — spans strictly increasing, inter-span gaps whitespace-only |
+| Idempotent re-indexing | `test_reindexing_an_unchanged_python_file_is_idempotent` (unit) **and** the live run above (`idempotent: true`) |
+| Rollback on injected failure | `test_python_file_ingestion_rolls_back_everything_on_injected_failure` |
+| Better retrieval, ≥10 labelled queries | `test_code_aware_chunking_beats_the_fixed_word_baseline_on_labelled_queries` — table above |
+
+### Part 3 — attacking my own claim
+
+Two adversarial tests, not one: the first is the correctness attack the
+feature was designed against; the second is a real security bug the first
+one's existence prompted me to go looking for, and found.
+
+**1. Phantom-boundary attack (correctness).** A naive boundary detector —
+"scan every line for one starting with `def ` at column 0" — is the
+obvious alternative to what shipped. `auth_service.py`'s `verify_token`
+docstring deliberately contains an example, written flush-left, that reads
+exactly like a real definition:
+
+```python
+def verify_token(token: str) -> bool:
+    """...
+def handle_request(request):
+    if not verify_token(request.token):
+        ...
+    """
+```
+
+The attack surface, as raw captured output — the naive method's own
+worldview, run for real against `auth_service.py`:
+
+```
+$ python -c "
+import re
+text = open('sandbox/code/auth_service.py', encoding='utf-8').read()
+print(re.findall(r'(?m)^def\s+(\w+)', text))
+"
+['login', 'logout', 'verify_token', 'handle_request']
+```
+
+`handle_request` is not a real function — it is example text inside
+`verify_token`'s docstring. A naive "column-0 `def` line" scanner cannot
+tell it apart from the three real definitions; a chunker built on it would
+carve a phantom 5th chunk out of the middle of a docstring. **This method
+was never shipped** — it exists only as the comparison baseline the test
+attacks — so there is no "before" broken *release* to show failing here;
+instead, `tests/test_python_code_chunking.py::test_docstring_example_code_does_not_create_a_phantom_boundary`
+runs both halves in one pass and asserts the real, shipped method is not
+fooled by the same input:
+
+```
+$ uv run pytest tests/test_python_code_chunking.py::test_docstring_example_code_does_not_create_a_phantom_boundary -v
+============================= test session starts =============================
+platform win32 -- Python 3.13.12, pytest-9.1.1, pluggy-1.6.0
+collecting ... collected 1 item
+
+tests/test_python_code_chunking.py::test_docstring_example_code_does_not_create_a_phantom_boundary PASSED [100%]
+
+============================== 1 passed in 0.52s ==============================
+```
+
+**2. Parser-stack-overflow denial of service (security — found, not
+assumed).** Prompted by being asked directly whether this change had any
+security bugs, I went looking rather than asserting no, and found a real
+one: `ast.parse()` does not only raise `SyntaxError` on malformed input —
+deeply-nested-enough source makes CPython's parser raise `MemoryError`
+instead, and `_python_boundaries()`'s first cut caught only `SyntaxError`.
+This one has a genuine shipped "before" state, so I reverted the one-line
+fix, ran the attack against the broken code, captured the real failure,
+then restored the fix and captured the same attack failing:
+
+**Before the fix — the attack succeeds and crashes the request path:**
+
+```
+$ uv run pytest tests/test_python_code_chunking.py::test_a_parser_stack_overflow_degrades_to_non_python_instead_of_crashing -v
+============================= test session starts =============================
+platform win32 -- Python 3.13.12, pytest-9.1.1, pluggy-1.6.0
+collecting ... collected 1 item
+
+tests/test_python_code_chunking.py::test_a_parser_stack_overflow_degrades_to_non_python_instead_of_crashing FAILED [100%]
+
+================================== FAILURES ===================================
+___ test_a_parser_stack_overflow_degrades_to_non_python_instead_of_crashing ___
+
+    attack = "import os\n" + "-" * 200_000 + "1"
+>   assert _python_boundaries(attack) is None, "must degrade, not raise"
+
+tests\test_python_code_chunking.py:115:
+s13code\core\memory\chunking.py:138: in _python_boundaries
+    tree = ast.parse(source)
+E   MemoryError: Parser stack overflowed - Python source too complex to parse
+
+C:\Users\rragh\AppData\Local\Programs\Python\Python313\Lib\ast.py:50: MemoryError
+=========================== short test summary info ===========================
+FAILED tests/test_python_code_chunking.py::test_a_parser_stack_overflow_degrades_to_non_python_instead_of_crashing
+============================== 1 failed in 0.68s ==============================
+```
+
+One ~200KB adversarial document — well under the API's 500,000-character
+limit on `POST /v1/agent/documents` — turns indexing into an unhandled
+crash instead of the graceful "not confidently Python, fall back to prose"
+behaviour every other malformed input already gets.
+
+**After the fix — the same attack, same file, now fails:**
+
+```
+$ uv run pytest tests/test_python_code_chunking.py::test_a_parser_stack_overflow_degrades_to_non_python_instead_of_crashing -v
+============================= test session starts =============================
+platform win32 -- Python 3.13.12, pytest-9.1.1, pluggy-1.6.0
+collecting ... collected 1 item
+
+tests/test_python_code_chunking.py::test_a_parser_stack_overflow_degrades_to_non_python_instead_of_crashing PASSED [100%]
+
+============================== 1 passed in 0.44s ==============================
+```
+
+Fixed by widening `_python_boundaries()`'s catch from `except SyntaxError`
+to `except Exception` — any parse failure now means "not confidently
+Python," the same outcome a `SyntaxError` already produced, instead of
+crashing the caller. This matches the pattern the sibling per-block LLM
+segmenter path already used a few lines below in the same file, and is
+now a permanent regression test, not just a one-off manual check.
+
+### Reproduce from a fresh checkout
+
+```bash
+# after the Part 1 setup above (both services running, Ollama running)
+uv run ruff check .
+uv run pytest -q                                    # 52 passed, 1 pre-existing unrelated flake
+uv run pytest tests/test_python_code_chunking.py tests/test_document_memory.py \
+              tests/test_code_retrieval_benchmark.py -v
+
+curl -s http://127.0.0.1:8113/v1/agent/runs \
+  -H 'Content-Type: application/json' \
+  -d '{"tenant_id": "course", "project_id": "code-chunking", "user_id": "student-01",
+       "agent_id": "assistant",
+       "prompt": "Index the file code/auth_service.py and tell me how a caller checks whether a token is still valid, according to this file."}'
+```
+
+The one pre-existing failure (`test_official_subscription_resumes_waiting_graph_and_maps_cancel`
+in `s13code/core/a2a_adapter/tests/test_hardening.py`, an unrelated A2A/gRPC
+test) is a suite-level timing flake, not introduced by this change: `git
+status` shows no file in that module touched, and it passes reliably
+(confirmed repeatedly) when run in isolation.
+
 ## License
 
 MIT. See `LICENSE`.

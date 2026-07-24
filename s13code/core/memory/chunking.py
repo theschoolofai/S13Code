@@ -8,6 +8,7 @@ avoids pairwise sentence calls and wastes no overlap tokens. Embeddings happen
 """
 from __future__ import annotations
 
+import ast
 import json
 import os
 import re
@@ -107,6 +108,74 @@ class HeadingTopicSegmenter:
         return block[headings[1].start():].strip() if len(headings) > 1 else ""
 
 
+_PY_DEFINITIONS = (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)
+
+
+def _python_boundaries(source: str) -> list[int] | None:
+    """Char offsets where each top-level Python definition begins.
+
+    Returns ``None`` when ``source`` is not Python: it fails to parse, or it
+    parses but shows no def/class/import signal at all (guards against
+    misclassifying a short prose fragment that happens to parse as a bare
+    expression). Only definitions become boundaries -- a leading `import`
+    line does not -- so a file's imports/docstring/constants group into the
+    first chunk instead of each import trying to become its own chunk.
+
+    A decorated definition's offset is its *first decorator's* line, not the
+    `def`/`class` line itself: since Python 3.8, `FunctionDef.lineno` points
+    at the `def` keyword, so without this a decorator would be silently
+    orphaned into the previous chunk.
+
+    Deliberately catches more than `SyntaxError`: adversarial input such as
+    tens of thousands of unary-minus tokens (`"-" * 200_000 + "1"`) makes
+    CPython's parser raise `MemoryError` ("Parser stack overflowed"), not
+    `SyntaxError` -- confirmed by direct test against this exact function.
+    Any failure to parse means "not confidently Python", the same outcome
+    a genuine `SyntaxError` already produces, so it is caught the same way
+    rather than being allowed to crash the caller.
+    """
+    try:
+        tree = ast.parse(source)
+    except Exception:
+        return None
+    if not tree.body:
+        return None
+    definitions = [node for node in tree.body if isinstance(node, _PY_DEFINITIONS)]
+    has_signal = bool(definitions) or any(isinstance(node, (ast.Import, ast.ImportFrom)) for node in tree.body)
+    if not has_signal:
+        return None
+    lines = source.splitlines(keepends=True)
+
+    def offset_of(node: ast.AST) -> int:
+        lineno = node.lineno
+        if isinstance(node, _PY_DEFINITIONS) and node.decorator_list:
+            lineno = node.decorator_list[0].lineno
+        return sum(len(line) for line in lines[:lineno - 1])
+
+    return sorted({0, *(offset_of(node) for node in definitions)})
+
+
+class PythonDefinitionSegmenter:
+    """Deterministic code-aware boundary: split after the first top-level
+    definition, using the real Python parser instead of an LLM topic
+    judgement -- which is the wrong tool for source code (see the session
+    transcript: "I can't be running a semantic chunker before I do the
+    semantic chunking... this is JavaScript code... this is Python code").
+
+    `_structural_end` already guarantees any block handed here is a
+    syntactically complete run of top-level statements, so `ast.parse` is
+    always safe. The returned text is always an exact slice of `block`, so
+    it always satisfies `semantic_chunks`'s existing verbatim-suffix check
+    with no new hallucination-fence logic required.
+    """
+
+    def second_topic(self, block: str) -> str:
+        boundaries = _python_boundaries(block)
+        if boundaries is None or len(boundaries) < 2:
+            return ""
+        return block[boundaries[1]:]
+
+
 def _take_words(text: str, limit: int) -> tuple[str, str]:
     """Take up to limit words while retaining the original Markdown bytes."""
     matches = list(re.finditer(r"\S+", text))
@@ -125,12 +194,34 @@ def _word_number(source: str, char_offset: int) -> int:
     return len(re.findall(r"\S+", source[:char_offset]))
 
 
-def _structural_end(source: str, start: int, nominal_end: int) -> int:
-    """Avoid cutting Markdown's indivisible structures at a word budget.
+def _structural_end(source: str, start: int, nominal_end: int, *,
+                    python_boundaries: list[int] | None = None) -> int:
+    """Avoid cutting an indivisible structure at a word budget.
 
     V2 still decides topical boundaries inside the returned block.  This only
-    prevents the budget cutter from opening a fence/table/heading fragment.
+    prevents the budget cutter from opening a fence/table/heading fragment,
+    or -- when `python_boundaries` is supplied -- a Python definition.
+
+    The Python check is a separate, exclusive branch rather than one more
+    check alongside the Markdown ones: a `# comment` line at column 0
+    matches the heading regex below, so running the Markdown checks against
+    real Python source risks snapping to an arbitrary comment instead of a
+    real definition. It also does something the Markdown branches never do:
+    if the *current* statement is itself bigger than the word budget (no
+    later boundary falls inside the window), it extends forward to the next
+    definition (or end of source) instead of returning the raw word-budget
+    cut -- so a single oversized function/class is kept whole rather than
+    sliced by word count. A class is still not sub-chunked by method (only
+    top-level statements are boundaries) -- the same "one oversized unit
+    becomes one big chunk" trade-off the base algorithm already accepts for
+    an over-budget prose paragraph.
     """
+    if python_boundaries is not None:
+        candidates = [offset for offset in python_boundaries if start < offset <= nominal_end]
+        if candidates:
+            return candidates[-1]
+        beyond = [offset for offset in python_boundaries if offset > nominal_end]
+        return beyond[0] if beyond else len(source)
     candidate = source[start:nominal_end]
     headings = list(re.finditer(r"(?m)^#{1,6}\s+.+$", candidate))
     if headings and headings[-1].start() > 0:
@@ -164,15 +255,26 @@ def semantic_chunks(markdown: str, embedder: Embedder, *, max_words: int = 512,
         markdown, _ = prepare_markdown(markdown)
     if not markdown.strip():
         return []
+    # Content-based detection, unconditional on `segmenter` -- mirrors how
+    # the existing fence/table/heading guard in `_structural_end` already
+    # applies regardless of which segmenter is selected. Prose fixtures do
+    # not parse as Python, so this is a no-op for every existing caller.
+    python_boundaries = _python_boundaries(markdown)
     if segmenter is None:
-        live = os.getenv("S13_LIVE_SEMANTIC_CHUNKING", "1" if use_live_segmenter else "0") == "1"
-        segmenter = OllamaTopicSegmenter() if live else HeadingTopicSegmenter()
+        if python_boundaries is not None:
+            segmenter = PythonDefinitionSegmenter()
+        else:
+            live = os.getenv("S13_LIVE_SEMANTIC_CHUNKING", "1" if use_live_segmenter else "0") == "1"
+            segmenter = OllamaTopicSegmenter() if live else HeadingTopicSegmenter()
 
     if isinstance(segmenter, OllamaTopicSegmenter):
         mode = "ollama_topic_segmenter"
         model = segmenter.model
     elif isinstance(segmenter, HeadingTopicSegmenter):
         mode = "heading_fallback"
+        model = None
+    elif isinstance(segmenter, PythonDefinitionSegmenter):
+        mode = "python_definition_segmenter"
         model = None
     else:
         mode = "injected_topic_segmenter"
@@ -185,7 +287,7 @@ def semantic_chunks(markdown: str, embedder: Embedder, *, max_words: int = 512,
         if not matches:
             break
         nominal_end = len(markdown) if len(matches) <= max_words else pending_start + matches[max_words - 1].end()
-        block_end = _structural_end(markdown, pending_start, nominal_end)
+        block_end = _structural_end(markdown, pending_start, nominal_end, python_boundaries=python_boundaries)
         # A structural boundary immediately at the start must not stall the
         # loop; then use the ordinary word budget for this one block.
         if block_end <= pending_start:

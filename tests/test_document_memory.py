@@ -5,9 +5,10 @@ from pathlib import Path
 import pytest
 
 from s13code.core.memory import MemoryKind, MemoryScope, MemoryStore
-from s13code.core.memory.chunking import DocumentChunk
+from s13code.core.memory.chunking import DocumentChunk, semantic_chunks
 from s13code.core.memory.embeddings import DeterministicEmbedder
 
+CODE_FIXTURES = Path(__file__).resolve().parent.parent / "sandbox" / "code"
 
 SCOPE = MemoryScope("tenant", "project", "user")
 
@@ -57,6 +58,56 @@ def test_document_ingestion_rolls_back_everything_on_embedding_failure(tmp_path:
     try:
         with pytest.raises(RuntimeError, match="embedding failed"):
             ingest(store, "one two", [chunk("one", 0), chunk("two", 1, start=4)])
+        assert store.db.execute("SELECT count(*) FROM documents").fetchone()[0] == 0
+        assert store.db.execute("SELECT count(*) FROM records WHERE kind='document_chunk'").fetchone()[0] == 0
+    finally:
+        store.close()
+
+
+def test_reindexing_an_unchanged_python_file_is_idempotent(tmp_path: Path):
+    """The code-aware chunker is just a new `TopicSegmenter`; it flows
+    through `MemoryStore.ingest_document()`'s existing idempotency
+    (`store.py:144-150`) unmodified -- proving that guarantee for the new
+    document type needs no new store-level code.
+    """
+    text = (CODE_FIXTURES / "queue_service.py").read_text(encoding="utf-8")
+    chunks = semantic_chunks(text, DeterministicEmbedder(128), preprocess=False)
+    assert len(chunks) > 1, "fixture should produce more than one chunk"
+    store = MemoryStore(tmp_path / "memory.sqlite", embedder=DeterministicEmbedder(128))
+    try:
+        first = ingest(store, text, chunks)
+        again = ingest(store, text, chunks)
+        assert first["version"] == 1
+        assert again["idempotent"] is True
+        assert again["record_ids"] == first["record_ids"]
+        assert store.db.execute("SELECT count(*) FROM documents WHERE state='active'").fetchone()[0] == 1
+    finally:
+        store.close()
+
+
+def test_python_file_ingestion_rolls_back_everything_on_injected_failure(tmp_path: Path):
+    """Same rollback guarantee as
+    `test_document_ingestion_rolls_back_everything_on_embedding_failure`,
+    now against a real chunked `.py` document -- `ingest_document()`'s
+    transaction (`store.py:153-182`) is untouched by this feature.
+    """
+    class FailingEmbedder(DeterministicEmbedder):
+        def __init__(self):
+            super().__init__(64); self.calls = 0
+        def embed_document(self, text: str) -> list[float]:
+            self.calls += 1
+            if self.calls == 2:
+                raise RuntimeError("embedding failed")
+            return super().embed_document(text)
+
+    text = (CODE_FIXTURES / "auth_service.py").read_text(encoding="utf-8")
+    embedder = FailingEmbedder()
+    chunks = semantic_chunks(text, DeterministicEmbedder(64), preprocess=False)
+    assert len(chunks) > 1, "fixture should produce more than one chunk"
+    store = MemoryStore(tmp_path / "memory.sqlite", embedder=embedder)
+    try:
+        with pytest.raises(RuntimeError, match="embedding failed"):
+            ingest(store, text, chunks)
         assert store.db.execute("SELECT count(*) FROM documents").fetchone()[0] == 0
         assert store.db.execute("SELECT count(*) FROM records WHERE kind='document_chunk'").fetchone()[0] == 0
     finally:
