@@ -14,4 +14,11 @@ htmlcov/
 benchmark.json
 benchmark.md
 a2a-proof.json
+# Generated proof output: contains real run ids and local absolute paths.
+*-proof.json
+*-proof.md
+proof-*.json
+proof-*.md
+speculation-proof.*
+.a2a-proof-state/
 .DS_Store

@@ -13,6 +13,8 @@ from dataclasses import dataclass, field
 from enum import StrEnum
 from typing import TYPE_CHECKING, Any, Awaitable, Callable, Protocol
 
+from .speculation import SpeculationGroup
+
 if TYPE_CHECKING:
     from .store import GraphStore
 
@@ -42,6 +44,10 @@ class GraphPatch:
 
     ``connect`` uses ``(parent, child)`` pairs. A waited node can be made
     runnable later with ``resume``; it is never silently retried.
+
+    ``speculate`` declares that some of the added nodes are *alternatives*: the
+    store commits the group to one winner and cancels the rest, so the planner
+    never has to race its own siblings by hand.
     """
 
     add: tuple[TaskSpec, ...] = ()
@@ -49,6 +55,7 @@ class GraphPatch:
     cancel: tuple[str, ...] = ()
     wait: tuple[str, ...] = ()
     resume: tuple[str, ...] = ()
+    speculate: tuple[SpeculationGroup, ...] = ()
     finish: bool = False
     reason: str = ""
 
@@ -82,6 +89,9 @@ class RunReport:
     finished: bool
     executed: tuple[str, ...]
     waiting: tuple[str, ...]
+    # Nodes whose completed result the store refused to admit. A non-empty
+    # tuple is the normal outcome of a speculation, not an error.
+    refused: tuple[str, ...] = ()
 
 
 class LiveGraphExecutor:
@@ -112,6 +122,7 @@ class LiveGraphExecutor:
         await self._replay_pending_planner_events(run_id)
 
         executed: list[str] = []
+        refused: list[str] = []
         in_flight: dict[asyncio.Task[tuple[TaskSpec, bool, dict[str, Any]]], TaskSpec] = {}
         while True:
             # Fill free worker slots before waiting.  Crucially, after *one*
@@ -146,13 +157,15 @@ class LiveGraphExecutor:
                     # the coroutine, so there is no synthetic failed outcome.
                     continue
 
-                # A sibling completion may have caused the planner to cancel
-                # this task in the same event-loop turn. Its late result is
-                # intentionally discarded: cancellation is a graph decision,
-                # not an execution race the worker gets to win.
-                if self.store.node_state(run_id, task.id) == NodeState.CANCELLED:
+                # A sibling completion may have cancelled this task, or finished
+                # the run, in the same event-loop turn. The store — not this
+                # loop — decides whether the late result may enter the graph,
+                # and journals the refusal either way. Cancellation is a graph
+                # decision, not an execution race the worker gets to win.
+                admitted, event, _ = self.store.admit_result(run_id, completed_task.id, success, payload)
+                if not admitted:
+                    refused.append(completed_task.id)
                     continue
-                event = self.store.record_outcome(run_id, completed_task.id, success, payload)
                 executed.append(completed_task.id)
                 if not self.store.is_finished(run_id):
                     await self._plan(run_id, event)
@@ -162,11 +175,11 @@ class LiveGraphExecutor:
                     # The optional test stop never leaves an unjournalled
                     # coroutine behind: launch capacity above prevented extra
                     # work from entering this process.
-                    return self._report(run_id, executed)
+                    return self._report(run_id, executed, refused)
 
             if self.store.is_finished(run_id):
                 self._cancel_graph_cancelled_tasks(run_id, in_flight, cancel_all=True)
-        return self._report(run_id, executed)
+        return self._report(run_id, executed, refused)
 
     async def _execute(self, task: TaskSpec) -> tuple[TaskSpec, bool, dict[str, Any]]:
         worker = self.skills.get(task.skill)
@@ -197,6 +210,12 @@ class LiveGraphExecutor:
     async def _plan(self, run_id: str, event: Event | None) -> GraphPatch:
         if event is None:
             raise RuntimeError("run has no start event")
+        # Settle first, so the planner always sees a graph in which a decided
+        # speculation has already cancelled its losers. Settling here rather
+        # than in the run loop also covers crash replay, and it is idempotent.
+        self.store.settle_speculation(run_id, event.node_id)
+        if self.store.is_finished(run_id):
+            return GraphPatch()
         patch = await self.planner.plan(self.store.snapshot(run_id), event)
         self.store.apply_patch(run_id, patch, trigger_event=event.sequence)
         return patch
@@ -207,7 +226,7 @@ class LiveGraphExecutor:
                 return
             await self._plan(run_id, event)
 
-    def _report(self, run_id: str, executed: list[str]) -> RunReport:
+    def _report(self, run_id: str, executed: list[str], refused: list[str] | None = None) -> RunReport:
         snapshot = self.store.snapshot(run_id)
         waiting = tuple(nid for nid, node in snapshot.nodes.items() if node["state"] == NodeState.WAITING)
-        return RunReport(run_id, snapshot.finished, tuple(executed), waiting)
+        return RunReport(run_id, snapshot.finished, tuple(executed), waiting, tuple(refused or ()))

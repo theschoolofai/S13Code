@@ -14,13 +14,44 @@ from datetime import datetime, timedelta
 from pathlib import Path
 from typing import Any
 
-from s13code.core.live_graph import GraphPatch, GraphStore, LiveGraphExecutor, TaskSpec
+from s13code.core.live_graph import GraphPatch, GraphStore, LiveGraphExecutor, SpeculationGroup, TaskSpec
 from s13code.core.memory import MemoryKind, MemoryRecord, MemoryScope, MemoryStore, Principal, SourceRef
 from s13code.core.memory.embeddings import OllamaNomicEmbedder
 from s13code.planner import ConstrainedGraphPatchPlanner
 from s13code.tools import fetch_url, sandbox_files, sandbox_path, web_search
 
 TextLLM = Callable[[str, str], Awaitable[dict[str, Any]]]
+
+# Stable node ids for the hedged-evidence speculation. They are constants so a
+# trace, a test and the README all name the same nodes.
+HEDGE_GROUP, HEDGE_LOCAL, HEDGE_WEB = "evidence_race", "evidence_local", "evidence_web"
+
+# Skills whose result carries scoped-memory hits the answer worker may cite.
+RECALL_SKILLS = frozenset({"memory_recall", "hedged_memory_recall"})
+# Skills whose result carries web search hits.
+RESEARCH_SKILLS = frozenset({"researcher", "hedged_web_research"})
+
+# Long natural-language prompts return nothing from a keyword search engine.
+SEARCH_QUERY_WORDS = 16
+
+
+def _search_query(prompt: str) -> str:
+    """Turn a conversational prompt into something a search engine answers.
+
+    Vector recall is happy with a whole sentence; a keyword index is not. The
+    first sentence, minus any leading instruction clause, capped at a handful of
+    words, is a deliberately dumb transformation — it is inspectable, and its
+    result is journalled in the node input so a reviewer can see exactly what
+    was searched. A prompt whose meaning lives past the first sentence is a
+    known limitation of this shaping, not a hidden one.
+    """
+    sentence = re.split(r"(?<=[.?!])\s", prompt.strip())[0]
+    sentence = re.sub(r"^(?:using|with|from)\b[^,]*,\s*", "", sentence, flags=re.IGNORECASE)
+    sentence = re.sub(r"^(?:please\s+)?(?:tell me|explain|describe|summarise|summarize)\s+", "",
+                      sentence, flags=re.IGNORECASE)
+    return " ".join(sentence.split()[:SEARCH_QUERY_WORDS]).strip(" ,.?!") or prompt[:120]
+
+EVIDENCE_STRATEGIES = ("auto", "hedge")
 
 
 def _work_intent(prompt: str) -> tuple[str, list[TaskSpec]]:
@@ -98,13 +129,14 @@ class S13Runtime:
 
     async def run(self, *, prompt: str | None, scope: MemoryScope | None, llm: TextLLM,
                   source_uri: str | None, source_author: str | None, run_id: str | None = None,
-                  resume: bool = False) -> dict[str, Any]:
+                  resume: bool = False, evidence_strategy: str = "auto") -> dict[str, Any]:
         run_id = run_id or f"run-{uuid.uuid4().hex[:12]}"
         if resume:
             context = self.graph.context(run_id)
             prompt = str(context["prompt"])
             scope = MemoryScope(**context["scope"])
             source_uri, source_author, inbound_id = context["source_uri"], context["source_author"], context.get("inbound_id")
+            evidence_strategy = context.get("evidence_strategy", evidence_strategy)
         else:
             if prompt is None or scope is None or source_uri is None or source_author is None:
                 raise ValueError("new runs require prompt, scope, and source identity")
@@ -116,12 +148,25 @@ class S13Runtime:
                                               "project_id": scope.project_id, "user_id": scope.user_id,
                                               "agent_id": scope.agent_id, "run_id": scope.run_id},
                                               "source_uri": source_uri, "source_author": source_author,
-                                              "inbound_id": inbound_id})
+                                              "inbound_id": inbound_id, "evidence_strategy": evidence_strategy})
         assert prompt is not None and scope is not None and source_uri is not None and source_author is not None
         user_source = SourceRef(source_uri, source_author, excerpt=prompt)
 
         runtime = self
         mode, initial_frontier = _work_intent(prompt)
+        if evidence_strategy == "hedge":
+            # The user asked for the fastest trustworthy evidence rather than a
+            # particular source. Both routes are launched; the store commits to
+            # whichever lands first and cancels the other, so the loser cannot
+            # bill another provider call or contribute to the answer.
+            mode = "hedged_evidence"
+            initial_frontier = [
+                TaskSpec(HEDGE_LOCAL, "hedged_memory_recall", {"query": prompt},
+                         {"agent": "local_memory_retriever"}),
+                TaskSpec(HEDGE_WEB, "hedged_web_research",
+                         {"query": _search_query(prompt), "prompt": prompt, "max_results": 3},
+                         {"agent": "web_researcher"}),
+            ]
         explicit_memory = bool(re.search(
             r"\b(remember|save (?:this|that)|keep (?:this|that) in mind|correction:)\b", prompt, re.IGNORECASE
         ))
@@ -141,8 +186,25 @@ class S13Runtime:
                     first = list(initial_frontier)
                     if explicit_memory:
                         first.append(TaskSpec("remember", "remember_explicit_fact", {"text": prompt}))
+                    if mode == "hedged_evidence":
+                        return GraphPatch(add=tuple(first), speculate=(SpeculationGroup(
+                            HEDGE_GROUP, (HEDGE_LOCAL, HEDGE_WEB),
+                            reason="race scoped memory against allow-listed web research"),),
+                            reason="hedged evidence frontier: first usable source wins")
                     return GraphPatch(add=tuple(first),
                                       reason=f"first frontier selected for {mode}")
+                if mode == "hedged_evidence" and event.node_id in {HEDGE_LOCAL, HEDGE_WEB}:
+                    # The executor settles the group before planning, so the
+                    # snapshot already shows the loser cancelled. The answer
+                    # node is created here and nowhere earlier: it cannot exist
+                    # before the evidence it depends on.
+                    if event.kind == "task_succeeded" and graph.nodes[event.node_id]["state"] == "succeeded":
+                        return GraphPatch(add=(TaskSpec("answer", "answer_with_evidence", {"query": prompt}),),
+                                          connect=((event.node_id, "answer"),),
+                                          reason=f"speculation committed to {event.node_id}")
+                    if all(graph.nodes[nid]["state"] in {"failed", "cancelled"} for nid in (HEDGE_LOCAL, HEDGE_WEB)):
+                        return self.answer_patch(graph, reason="every hedged evidence route failed; explain it")
+                    return GraphPatch()
                 if event.node_id == "index_file" and event.kind == "task_succeeded":
                     return GraphPatch(add=(TaskSpec("recall", "memory_recall", {"query": prompt}),),
                                       connect=(("index_file", "recall"),),
@@ -244,26 +306,64 @@ class S13Runtime:
             return {"hits": [{"id": hit.id, "kind": hit.kind.value, "text": hit.text,
                                "sources": [source.uri for source in hit.sources]} for hit in hits]}
 
+        async def hedged_recall(task: TaskSpec) -> dict[str, Any]:
+            """Local recall as a *race entrant*, where "nothing found" is a loss.
+
+            The store's commit policy is `first_success`; deciding what counts
+            as a usable result is domain knowledge and belongs here, not in the
+            graph. An empty recall is a route that did not deliver evidence, so
+            it fails and lets the web branch keep running. If both routes fail
+            the group is journalled `speculation_exhausted` and the answer says
+            so rather than inventing a source.
+            """
+            result = await recall(task)
+            if not result["hits"]:
+                raise LookupError("no authorized local evidence matched this request")
+            return result
+
+        async def hedged_research(task: TaskSpec) -> dict[str, Any]:
+            """Web research as a race entrant, under the same "no evidence, no win" rule."""
+            result = await run_researcher(task)
+            if not result.get("hits"):
+                raise LookupError(f"web search returned no results for {task.input['query']!r}")
+            return result
+
         async def answer(_: TaskSpec) -> dict[str, Any]:
             snapshot = runtime.graph.snapshot(run_id)
             evidence: list[dict[str, Any]] = []
-            recall_result = snapshot.nodes.get("recall", {}).get("result") or {}
-            evidence.extend(recall_result.get("hits", []))
+            # Collect by skill, not by node id: a hedged run names its retrieval
+            # node `evidence_local`. A cancelled loser has no result and so
+            # contributes nothing — that is the non-leakage property, seen from
+            # the answer's side.
+            for retrieval_id in sorted(snapshot.nodes):
+                node = snapshot.nodes[retrieval_id]
+                if node["skill"] in RECALL_SKILLS and node["state"] == "succeeded":
+                    evidence.extend((node.get("result") or {}).get("hits", []))
             remembered = snapshot.nodes.get("remember", {}).get("result", {}).get("fact")
             if remembered:
                 evidence = [remembered, *evidence]
             for node_id, node in snapshot.nodes.items():
                 result = node.get("result") or {}
-                if node["skill"] == "fetch_url" and result.get("text"):
+                # A visible failure is evidence, and it is checked first: a
+                # failed `researcher` used to match its skill branch, produce no
+                # hits, and vanish from the answer entirely. Honest failure
+                # means the error reaches the user, not that it is swallowed.
+                if node["state"] == "failed":
+                    evidence.append({"text": result.get("error", "task failed"),
+                                     "sources": [f"graph://{run_id}/{node_id}"], "kind": "failure"})
+                elif node["skill"] == "fetch_url" and result.get("text"):
                     evidence.append({"text": result["text"][:12_000], "sources": [result["url"]], "kind": "web_page"})
                 elif node["skill"] == "web_search":
                     for hit in result.get("hits", []):
                         evidence.append({"text": f"{hit.get('title', '')}: {hit.get('snippet', '')}",
                                          "sources": [hit.get("url", f"search://{node_id}")], "kind": "search_result"})
-                elif node["skill"] == "researcher":
+                elif node["skill"] in RESEARCH_SKILLS:
                     for hit in result.get("hits", []):
                         evidence.append({"text": f"{hit.get('title', '')}: {hit.get('snippet', '')}",
                                          "sources": [hit.get("url", f"graph://{run_id}/{node_id}")], "kind": "research"})
+                    if result.get("text"):
+                        evidence.append({"text": result["text"], "sources": [f"graph://{run_id}/{node_id}"],
+                                         "kind": "role_output"})
                 elif node["skill"] == "index_file" and result.get("source_uri"):
                     evidence.append({"text": f"Indexed {result['chunks']} semantic chunks from this document.",
                                      "sources": [result["source_uri"]], "kind": "index_report"})
@@ -272,9 +372,6 @@ class S13Runtime:
                 elif node["skill"] == "create_reminder" and result.get("artifacts"):
                     evidence.append({"text": "Calendar reminders created: " + ", ".join(result["artifacts"]),
                                      "sources": result["artifacts"], "kind": "calendar_artifact"})
-                elif node["state"] == "failed":
-                    evidence.append({"text": result.get("error", "task failed"),
-                                     "sources": [f"graph://{run_id}/{node_id}"], "kind": "failure"})
             # Keep the prompt bounded without hiding which source supplied a claim.
             bounded, used = [], 0
             for item in evidence:
@@ -407,7 +504,8 @@ class S13Runtime:
             planner = ConstrainedGraphPatchPlanner(llm, deterministic, goal=prompt)
         role_workers = {role: run_role for role in ("distiller", "summariser", "formatter", "coder_validator")}
         report = await LiveGraphExecutor(self.graph, planner, {
-            "memory_recall": recall, "remember_explicit_fact": remember_explicit,
+            "memory_recall": recall, "hedged_memory_recall": hedged_recall,
+            "hedged_web_research": hedged_research, "remember_explicit_fact": remember_explicit,
             "web_search": run_search, "fetch_url": run_fetch, "index_file": run_index,
             "list_directory": list_directory, "read_file": run_read_file, "create_reminder": create_reminder,
             "answer_with_evidence": answer, "researcher": run_researcher, "retriever": run_retriever, **role_workers,
@@ -422,8 +520,14 @@ class S13Runtime:
         return {"run_id": run_id, "status": "completed" if answer_state == "succeeded" else "failed",
                 "answer": answer.get("answer", ""), "provider": answer.get("provider"),
                 "model": answer.get("model"), "graph": {"finished": report.finished, "nodes": snapshot.nodes,
-                "edges": snapshot.edges}, "trace": {"planner": getattr(planner, "last_selection", {"mode": "deterministic"}),
-                "agents": trace}, "events": [event.__dict__ for event in self.graph.events(run_id)]}
+                "edges": snapshot.edges},
+                "speculations": self.graph.speculations(run_id),
+                # Nodes whose completed result the store refused. For a hedged
+                # run this is the audit trail of the cancelled branch.
+                "refused": list(report.refused),
+                "trace": {"planner": getattr(planner, "last_selection", {"mode": "deterministic"}),
+                "intent": mode, "evidence_strategy": evidence_strategy, "agents": trace},
+                "events": [event.__dict__ for event in self.graph.events(run_id)]}
 
     def remember_fact(self, *, text: str, scope: MemoryScope, source_uri: str, source_author: str,
                       principal: Principal, supersedes_id: str | None = None) -> dict[str, Any]:

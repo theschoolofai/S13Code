@@ -1,6 +1,8 @@
 """Local S13 runtime endpoints."""
 from __future__ import annotations
 
+from typing import Literal
+
 from fastapi import APIRouter, HTTPException, Request
 from pydantic import BaseModel, Field
 
@@ -26,6 +28,9 @@ class ScopeBody(BaseModel):
 
 class RunBody(ScopeBody):
     prompt: str = Field(min_length=1, max_length=40_000)
+    # "hedge" races scoped memory against allow-listed web research and lets
+    # the store commit to whichever lands first, cancelling the other.
+    evidence_strategy: Literal["auto", "hedge"] = "auto"
 
 
 class ResumeBody(BaseModel):
@@ -57,7 +62,8 @@ async def run(body: RunBody, request: Request):
     try:
         return await runtime.run(prompt=body.prompt, scope=body.scope(),
                                  llm=lambda prompt, system: gateway_text_llm(request.app, prompt, system),
-                                 source_uri="api://agent/runs", source_author=body.user_id or "api-user")
+                                 source_uri="api://agent/runs", source_author=body.user_id or "api-user",
+                                 evidence_strategy=body.evidence_strategy)
     except RuntimeError as error:
         raise HTTPException(503, str(error)) from error
 
