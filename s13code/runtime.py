@@ -76,6 +76,14 @@ def _work_intent(prompt: str) -> tuple[str, list[TaskSpec]]:
             TaskSpec("search_weather", "researcher",
                      {"query": "Tokyo Saturday weather forecast", "max_results": 3}, {"agent": "weather_researcher"}),
         ]
+
+    if "speculative" in lower or "speculatively" in lower:
+        query_match = re.search(r"speculatively\s+(?:search|research)\s+(?:for\s+)?['\"]?([^'\"\n]+)['\"]?", prompt, re.IGNORECASE)
+        search_query = query_match.group(1).rstrip(".,\"'") if query_match else prompt
+        return "speculative_search", [
+            TaskSpec("speculative_fast", "researcher", {"query": search_query, "max_results": 2, "strategy": "fast"}, {"agent": "fast_researcher"}),
+            TaskSpec("speculative_slow", "researcher", {"query": search_query, "max_results": 5, "strategy": "thorough"}, {"agent": "thorough_researcher"}),
+        ]
     return "memory", [TaskSpec("recall", "memory_recall", {"query": prompt})]
 
 
@@ -197,6 +205,16 @@ class S13Runtime:
                                               connect=tuple((parent, "distill") for parent in parents),
                                               reason="research evidence landed; specialist synthesis can begin")
                         return self.answer_patch(graph, reason="the current research frontier has landed")
+                if mode == "speculative_search" and event.node_id in {"speculative_fast", "speculative_slow"} and event.kind == "task_succeeded":
+                    if "distill" not in graph.nodes:
+                        winner = event.node_id
+                        loser = "speculative_slow" if winner == "speculative_fast" else "speculative_fast"
+                        return GraphPatch(
+                            add=(TaskSpec("distill", "distiller", {"query": prompt}, {"agent": "distiller"}),),
+                            connect=((winner, "distill"),),
+                            cancel=(loser,),
+                            reason=f"speculative winner {winner} succeeded; cancel {loser} and distill evidence"
+                        )
                 if mode == "structured_population" and event.node_id == "distill":
                     return GraphPatch(add=(TaskSpec("validate", "coder_validator", {"query": prompt}, {"agent": "structured_validator"}),),
                                       connect=(("distill", "validate"),), reason="validate city structure before answering")

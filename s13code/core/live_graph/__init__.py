@@ -8,9 +8,9 @@ from .core import (
     NodeState,
     TaskSpec,
 )
-from .store import GraphStore
+from .store import GraphMutationError, GraphStore
 
 __all__ = [
-    "Event", "GraphPatch", "GraphSnapshot", "GraphStore",
+    "Event", "GraphMutationError", "GraphPatch", "GraphSnapshot", "GraphStore",
     "LiveGraphExecutor", "NodeState", "TaskSpec",
 ]
