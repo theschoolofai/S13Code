@@ -210,6 +210,13 @@ class S13Runtime:
                     return GraphPatch(finish=True, reason="grounded answer produced")
                 if event.node_id == "answer" and event.kind == "task_failed":
                     return GraphPatch(finish=True, reason="answer worker failed; failure retained in journal")
+                # An adaptively planned graph names its own nodes, so none of the
+                # id-prefixed rules above can recognise its frontier. Once every
+                # planned task has landed and nothing answers the goal, answer.
+                if "answer" not in graph.nodes and event.kind in {"task_succeeded", "task_failed"}:
+                    work = [node for node_id, node in graph.nodes.items() if node_id != "answer"]
+                    if work and all(node["state"] in {"succeeded", "failed", "cancelled"} for node in work):
+                        return self.answer_patch(graph, reason="all planned work reached a terminal state")
                 return GraphPatch()
 
         async def recall(task: TaskSpec) -> dict[str, Any]:
@@ -423,6 +430,9 @@ class S13Runtime:
                 "answer": answer.get("answer", ""), "provider": answer.get("provider"),
                 "model": answer.get("model"), "graph": {"finished": report.finished, "nodes": snapshot.nodes,
                 "edges": snapshot.edges}, "trace": {"planner": getattr(planner, "last_selection", {"mode": "deterministic"}),
+                # One entry per planning event. A single overwritten field hides
+                # a planner that fell back on every event but the last.
+                "planner_decisions": getattr(planner, "selections", []),
                 "agents": trace}, "events": [event.__dict__ for event in self.graph.events(run_id)]}
 
     def remember_fact(self, *, text: str, scope: MemoryScope, source_uri: str, source_author: str,

@@ -13,16 +13,25 @@ class GatewayClient:
         self._client = client or httpx.AsyncClient(timeout=120)
         self._owns_client = client is None
 
-    async def complete(self, prompt: str, system: str, *, session: str | None = None) -> dict[str, Any]:
+    async def complete(self, prompt: str, system: str, *, session: str | None = None,
+                       response_format: dict[str, Any] | None = None,
+                       max_tokens: int | None = None) -> dict[str, Any]:
         payload: dict[str, Any] = {
             "messages": [{"role": "user", "content": prompt}],
             "system": system,
-            "max_tokens": 700,
+            # Reasoning models bill thinking against this budget, so a caller
+            # whose reply must parse needs room the prose default does not give.
+            "max_tokens": max_tokens or int(os.getenv("S13_MAX_TOKENS", "700")),
             "temperature": 0,
             "reasoning": "off",
             "agent": "s13_answer",
             "session": session,
         }
+        # A caller that must parse the reply asks the gateway to constrain the
+        # decoding instead of hoping prose happens to be JSON. GLC maps this to
+        # the provider's native structured-output switch.
+        if response_format is not None:
+            payload["response_format"] = response_format
         # "gemini" is a logical gateway provider. GLC expands it to the
         # independently metered gemini_1..N key pool; S13Code never sees keys.
         if provider := os.getenv("S13_GATEWAY_PROVIDER"):
@@ -31,7 +40,10 @@ class GatewayClient:
         if response.status_code >= 400:
             raise RuntimeError(f"GLC /v1/chat returned {response.status_code}: {response.text[:500]}")
         body = response.json()
-        return {"text": body.get("text", ""), "provider": body.get("provider"), "model": body.get("model")}
+        # stop_reason travels with the text. Without it a caller cannot tell a
+        # finished reply from one the token budget cut in half.
+        return {"text": body.get("text", ""), "provider": body.get("provider"), "model": body.get("model"),
+                "stop_reason": body.get("stop_reason")}
 
     async def health(self) -> dict[str, Any]:
         response = await self._client.get(f"{self.base_url}/healthz", timeout=3)
