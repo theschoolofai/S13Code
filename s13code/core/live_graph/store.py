@@ -105,7 +105,12 @@ class GraphStore:
                           WHERE e.run_id=n.run_id AND e.child_id=n.id AND p.state != ?)
           ORDER BY n.id LIMIT ?
         """, (run_id, NodeState.PENDING, NodeState.SUCCEEDED, limit)).fetchall()
-        return [TaskSpec(r["id"], r["skill"], json.loads(r["input_json"]), json.loads(r["metadata_json"])) for r in rows]
+        result = []
+        for r in rows:
+            meta = json.loads(r["metadata_json"])
+            spec = meta.get("speculative", False)
+            result.append(TaskSpec(r["id"], r["skill"], json.loads(r["input_json"]), meta, speculative=spec))
+        return result
 
     def mark_running(self, run_id: str, tasks: list[TaskSpec]) -> None:
         with self.db:
@@ -166,8 +171,12 @@ class GraphStore:
                     raise GraphMutationError(f"can only resume waiting task {nid}")
 
             for task in patch.add:
+                meta = dict(task.metadata)
+                if task.speculative:
+                    meta["speculative"] = True
                 self.db.execute("INSERT INTO nodes VALUES (?, ?, ?, ?, ?, ?, NULL)",
-                                (run_id, task.id, task.skill, json.dumps(task.input), json.dumps(task.metadata), NodeState.PENDING))
+                                (run_id, task.id, task.skill, json.dumps(task.input), json.dumps(meta), NodeState.PENDING))
+
             for parent, child in patch.connect:
                 self.db.execute("INSERT OR IGNORE INTO edges VALUES (?, ?, ?)", (run_id, parent, child))
             # Detect cycles after adding all edges, while the transaction can still roll back.

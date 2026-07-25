@@ -34,6 +34,8 @@ class TaskSpec:
     skill: str
     input: dict[str, Any] = field(default_factory=dict)
     metadata: dict[str, Any] = field(default_factory=dict)
+    speculative: bool = False
+
 
 
 @dataclass(frozen=True)
