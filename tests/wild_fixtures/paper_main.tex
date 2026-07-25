@@ -1,0 +1,41 @@
+% Synthetic LaTeX fixture that reproduces the shape of an arXiv-distributed
+% paper's *main* file — the top-level document that imports body chapters
+% via \input{} and cites a bibliography via \bibliography{}.  A real arXiv
+% e-print tarball follows this exact shape.  Test asserts that the extractor
+% strips every LaTeX control sequence below and preserves the abstract body.
+%
+% All content is synthetic (Synthetic Author One, etc.); no third-party
+% intellectual property is reproduced.
+
+\documentclass{article}
+\usepackage{amsmath}
+\usepackage{graphicx}
+
+\title{Synthetic Study of Non-Recurrent Sequence Models}
+\author{Synthetic Author One \and Synthetic Author Two}
+\date{2026}
+
+\begin{document}
+\maketitle
+
+\begin{center}
+   \color{red}
+   \large This is a fixture; the notice format mirrors a real journal
+   header. The extractor must strip \verb|\begin{center}|,
+   \verb|\color{red}| and \verb|\large| before Rohan V2 sees the text.
+\end{center}
+
+\begin{abstract}
+Sequence models that dispense with recurrence and convolutions can be
+built purely from attention. This synthetic abstract exists to prove
+that the extractor keeps its prose while dropping the wrapper markers.
+\end{abstract}
+
+\input{intro_chapter}
+\input{model_chapter}
+\input{results_chapter}
+
+\bibliographystyle{plain}
+\bibliography{refs}
+
+\end{document}

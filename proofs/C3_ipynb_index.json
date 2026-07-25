@@ -1,0 +1,780 @@
+{
+  "run_id": "run-9dec1070947e",
+  "status": "completed",
+  "answer": "Based on the index reports, the `.ipynb` files under `papers_ipynb/` have been indexed as follows:",
+  "provider": "gemini_1",
+  "model": "gemini-3.5-flash",
+  "graph": {
+    "finished": true,
+    "nodes": {
+      "answer": {
+        "id": "answer",
+        "skill": "answer_with_evidence",
+        "input": {
+          "query": "Index every .ipynb file under papers_ipynb/. Confirm how many chunks were indexed in total."
+        },
+        "metadata": {},
+        "state": "succeeded",
+        "result": {
+          "answer": "Based on the index reports, the `.ipynb` files under `papers_ipynb/` have been indexed as follows:",
+          "provider": "gemini_1",
+          "model": "gemini-3.5-flash",
+          "evidence_count": 3
+        }
+      },
+      "index_1": {
+        "id": "index_1",
+        "skill": "index_file",
+        "input": {
+          "path": "papers_ipynb/attention_walkthrough.ipynb"
+        },
+        "metadata": {},
+        "state": "succeeded",
+        "result": {
+          "source_uri": "file://<sandbox>/papers_ipynb/attention_walkthrough.ipynb",
+          "chunks": 3,
+          "record_ids": [
+            "mem_b4bcf942a84f46e9988a7a576d8f8da4",
+            "mem_1867fd52467849d0beb201176f123d6e",
+            "mem_5f69cca10968445894919dc690f3fc02"
+          ],
+          "document_id": "doc_376380e4e3fd5a1a1f5da401",
+          "document_version": 1,
+          "idempotent": false,
+          "preprocessing": "jupyter_notebook",
+          "source_words": 344,
+          "indexed_words": 222,
+          "provenance": {
+            "source_sha256": "390078e6dc5378215ab766ace4d80afacc66f53a06f686c6fa25f173a31ae692",
+            "prepared_sha256": "baadbc3d8d68c461bedbf17f42a3693480f8699f6580c883161b9c60c4513c73",
+            "excluded_words": 122,
+            "source_author": "local-indexer"
+          },
+          "manifest": [
+            {
+              "id": "mem_b4bcf942a84f46e9988a7a576d8f8da4",
+              "ordinal": 0,
+              "heading": "Attention Walkthrough",
+              "words": 120,
+              "text": "# Attention Walkthrough\n\nThis notebook is a synthetic fixture. It explains scaled dot-product attention step by step so retrieval can be scored against labelled queries. The prose here is prose; the code cells are code.\n\n## Scaled Dot-Product Attention\n\nThe attention operation computes a weighted average of the value rows, where the weights come from the softmax of the query-key inner products divided by the square root of the key dimension. The scale factor keeps the softmax in a range with usable gradients when the vectors get long.\n\n```python\nimport numpy as np\n\ndef attention(query, key, value):\n    scores = query @ key.T / np.sqrt(key.shape[-1])\n    weights = np.exp(scores - scores.max()) \n    weights = weights / weights.sum(axis=-1, keepdims=True)\n    return weights @ value\n```",
+              "segmentation": {
+                "mode": "ollama_topic_segmenter",
+                "model": "phi4:latest",
+                "block_words": 190,
+                "outcome": "suffix_rollover",
+                "suffix_start_char": 795,
+                "suffix_words": 70
+              },
+              "source_start_char": 0,
+              "source_end_char": 795,
+              "source_start_word": 0,
+              "source_end_word": 120
+            },
+            {
+              "id": "mem_1867fd52467849d0beb201176f123d6e",
+              "ordinal": 1,
+              "heading": "Multi-Head Attention",
+              "words": 70,
+              "text": "## Multi-Head Attention\n\nMulti-head attention runs the same operation in several projected subspaces in parallel. Each head sees the same tokens but through a different linear projection, which lets the model attend to distinct relationships at different positions.\n\n```python\ndef multi_head(query, key, value, heads):\n    parts = np.split(query, heads, axis=-1), np.split(key, heads, axis=-1), np.split(value, heads, axis=-1)\n    outs = [attention(q, k, v) for q, k, v in zip(*parts)]\n    return np.concatenate(outs, axis=-1)\n```",
+              "segmentation": {
+                "mode": "ollama_topic_segmenter",
+                "model": "phi4:latest",
+                "block_words": 70,
+                "outcome": "non_suffix_rejected_kept_as_block"
+              },
+              "source_start_char": 795,
+              "source_end_char": 1325,
+              "source_start_word": 120,
+              "source_end_word": 190
+            },
+            {
+              "id": "mem_5f69cca10968445894919dc690f3fc02",
+              "ordinal": 2,
+              "heading": "Positional Encoding",
+              "words": 32,
+              "text": "## Positional Encoding\n\nAttention on its own is permutation-invariant. Positional encodings add a stable signal per position so the model can distinguish token order. Sinusoidal encodings work; learned per-position embeddings also work.",
+              "segmentation": {
+                "mode": "ollama_topic_segmenter",
+                "model": "phi4:latest",
+                "block_words": 32,
+                "outcome": "below_semantic_floor"
+              },
+              "source_start_char": 1327,
+              "source_end_char": 1563,
+              "source_start_word": 190,
+              "source_end_word": 222
+            }
+          ]
+        }
+      },
+      "index_2": {
+        "id": "index_2",
+        "skill": "index_file",
+        "input": {
+          "path": "papers_ipynb/dpo_walkthrough.ipynb"
+        },
+        "metadata": {},
+        "state": "succeeded",
+        "result": {
+          "source_uri": "file://<sandbox>/papers_ipynb/dpo_walkthrough.ipynb",
+          "chunks": 2,
+          "record_ids": [
+            "mem_731231ebec2445039428f92263f17882",
+            "mem_64c95b1f2471405ca5316000574a857a"
+          ],
+          "document_id": "doc_b20deca9977d554bd86aa07e",
+          "document_version": 1,
+          "idempotent": false,
+          "preprocessing": "jupyter_notebook",
+          "source_words": 263,
+          "indexed_words": 185,
+          "provenance": {
+            "source_sha256": "4e8d581975efe52264460c4d6c745f7a6779f83b79bec9d7438889645a7be9f0",
+            "prepared_sha256": "8643d0ca431709d5d3302e7a8ef00caa7f79d9a5f8dc3a9f0f839bce95d0ffc9",
+            "excluded_words": 78,
+            "source_author": "local-indexer"
+          },
+          "manifest": [
+            {
+              "id": "mem_731231ebec2445039428f92263f17882",
+              "ordinal": 0,
+              "heading": "DPO Walkthrough",
+              "words": 150,
+              "text": "# DPO Walkthrough\n\nDirect preference optimisation, worked through in prose and code. The claim: given preference pairs, you can shape a policy directly without training a scalar reward model first.\n\n## Why Skip the Reward Model\n\nThe reward model in RLHF is only ever used as a scalar signal that one completion is preferred over another. A closed-form substitution converts the preference-likelihood objective into a policy loss over the two completions directly, eliminating an entire training stage.\n\n```python\nimport numpy as np\n\ndef dpo_loss(logp_pi_yw, logp_pi_yl, logp_ref_yw, logp_ref_yl, beta=0.1):\n    delta_w = logp_pi_yw - logp_ref_yw\n    delta_l = logp_pi_yl - logp_ref_yl\n    return -np.log(1.0 / (1.0 + np.exp(-beta * (delta_w - delta_l))))\n```\n\n## Interpretation\n\nThe DPO loss upweights the log-probability of the preferred completion and downweights the dispreferred one, both relative to a fixed reference policy. The temperature beta controls how far the policy is allowed to drift from the reference during training.",
+              "segmentation": {
+                "mode": "ollama_topic_segmenter",
+                "model": "phi4:latest",
+                "block_words": 150,
+                "outcome": "non_suffix_rejected_kept_as_block"
+              },
+              "source_start_char": 0,
+              "source_end_char": 1035,
+              "source_start_word": 0,
+              "source_end_word": 150
+            },
+            {
+              "id": "mem_64c95b1f2471405ca5316000574a857a",
+              "ordinal": 1,
+              "heading": "Practical Notes",
+              "words": 35,
+              "text": "## Practical Notes\n\nTraining is stable across a wide temperature range. The reference policy is typically the supervised fine-tuned model. Learning rates should be small and schedules short — long schedules overfit the preference set.",
+              "segmentation": {
+                "mode": "ollama_topic_segmenter",
+                "model": "phi4:latest",
+                "block_words": 35,
+                "outcome": "below_semantic_floor"
+              },
+              "source_start_char": 1037,
+              "source_end_char": 1271,
+              "source_start_word": 150,
+              "source_end_word": 185
+            }
+          ]
+        }
+      },
+      "index_3": {
+        "id": "index_3",
+        "skill": "index_file",
+        "input": {
+          "path": "papers_ipynb/lora_walkthrough.ipynb"
+        },
+        "metadata": {},
+        "state": "succeeded",
+        "result": {
+          "source_uri": "file://<sandbox>/papers_ipynb/lora_walkthrough.ipynb",
+          "chunks": 3,
+          "record_ids": [
+            "mem_9334d556367948cc971ea13a52e5514b",
+            "mem_8a924c0f04ef4efbb3989d0695152b70",
+            "mem_b959fb8f95524c1b9238fda356a69f4b"
+          ],
+          "document_id": "doc_9555c329c801fa1d539eaea6",
+          "document_version": 1,
+          "idempotent": false,
+          "preprocessing": "jupyter_notebook",
+          "source_words": 277,
+          "indexed_words": 189,
+          "provenance": {
+            "source_sha256": "5afe5343b8d627c9c8302f8cd47f7769fe7244936779fbe7aa2fc65b65ce9f12",
+            "prepared_sha256": "8b27b25fd4b944b8048341179fddf2376d38c53902c38cd836459a275daa9cfc",
+            "excluded_words": 88,
+            "source_author": "local-indexer"
+          },
+          "manifest": [
+            {
+              "id": "mem_9334d556367948cc971ea13a52e5514b",
+              "ordinal": 0,
+              "heading": "LoRA Walkthrough",
+              "words": 91,
+              "text": "# LoRA Walkthrough\n\nThis notebook walks through low-rank adaptation. It is a synthetic fixture for testing structured extraction; the numbers below are illustrative, not measured.\n\n## The Additive Low-Rank Update\n\nGiven a frozen weight matrix W0, LoRA learns two smaller matrices A and B such that the effective weight during forward passes is W0 + A @ B. Only A and B receive gradients, which drops trainable-parameter counts by orders of magnitude.\n\n```python\nimport numpy as np\n\ndef lora_forward(x, W0, A, B):\n    return x @ (W0 + A @ B)\n```",
+              "segmentation": {
+                "mode": "ollama_topic_segmenter",
+                "model": "phi4:latest",
+                "block_words": 145,
+                "outcome": "suffix_rollover",
+                "suffix_start_char": 546,
+                "suffix_words": 54
+              },
+              "source_start_char": 0,
+              "source_end_char": 546,
+              "source_start_word": 0,
+              "source_end_word": 91
+            },
+            {
+              "id": "mem_8a924c0f04ef4efbb3989d0695152b70",
+              "ordinal": 1,
+              "heading": "Merging at Inference",
+              "words": 54,
+              "text": "## Merging at Inference\n\nBecause the update is additive, A @ B can be folded into W0 once training is done. That yields exactly the same computation as the base model at inference time — no extra parameters served, no extra latency.\n\n```python\ndef merge(W0, A, B):\n    return W0 + A @ B\n```",
+              "segmentation": {
+                "mode": "ollama_topic_segmenter",
+                "model": "phi4:latest",
+                "block_words": 54,
+                "outcome": "non_suffix_rejected_kept_as_block"
+              },
+              "source_start_char": 546,
+              "source_end_char": 836,
+              "source_start_word": 91,
+              "source_end_word": 145
+            },
+            {
+              "id": "mem_b959fb8f95524c1b9238fda356a69f4b",
+              "ordinal": 2,
+              "heading": "Choice of Rank",
+              "words": 44,
+              "text": "## Choice of Rank\n\nRanks of 4, 8, or 16 typically match full fine-tuning quality on many downstream tasks. Higher ranks help only when the task is far from the pretraining distribution, and even then the gains are modest against the extra parameter count.",
+              "segmentation": {
+                "mode": "ollama_topic_segmenter",
+                "model": "phi4:latest",
+                "block_words": 44,
+                "outcome": "non_suffix_rejected_kept_as_block"
+              },
+              "source_start_char": 838,
+              "source_end_char": 1093,
+              "source_start_word": 145,
+              "source_end_word": 189
+            }
+          ]
+        }
+      },
+      "list_directory": {
+        "id": "list_directory",
+        "skill": "list_directory",
+        "input": {
+          "path": "papers_ipynb/",
+          "suffix": ".ipynb"
+        },
+        "metadata": {},
+        "state": "succeeded",
+        "result": {
+          "paths": [
+            "papers_ipynb/attention_walkthrough.ipynb",
+            "papers_ipynb/dpo_walkthrough.ipynb",
+            "papers_ipynb/lora_walkthrough.ipynb"
+          ],
+          "count": 3
+        }
+      }
+    },
+    "edges": [
+      [
+        "index_1",
+        "answer"
+      ],
+      [
+        "index_2",
+        "answer"
+      ],
+      [
+        "index_3",
+        "answer"
+      ],
+      [
+        "list_directory",
+        "answer"
+      ],
+      [
+        "list_directory",
+        "index_1"
+      ],
+      [
+        "list_directory",
+        "index_2"
+      ],
+      [
+        "list_directory",
+        "index_3"
+      ]
+    ]
+  },
+  "trace": {
+    "planner": {
+      "mode": "deterministic"
+    },
+    "agents": {
+      "answer": {
+        "agent": "answer_with_evidence",
+        "skill": "answer_with_evidence",
+        "state": "succeeded",
+        "provider": "gemini_1",
+        "model": "gemini-3.5-flash"
+      },
+      "index_1": {
+        "agent": "index_file",
+        "skill": "index_file",
+        "state": "succeeded",
+        "provider": null,
+        "model": null
+      },
+      "index_2": {
+        "agent": "index_file",
+        "skill": "index_file",
+        "state": "succeeded",
+        "provider": null,
+        "model": null
+      },
+      "index_3": {
+        "agent": "index_file",
+        "skill": "index_file",
+        "state": "succeeded",
+        "provider": null,
+        "model": null
+      },
+      "list_directory": {
+        "agent": "list_directory",
+        "skill": "list_directory",
+        "state": "succeeded",
+        "provider": null,
+        "model": null
+      }
+    }
+  },
+  "events": [
+    {
+      "sequence": 76,
+      "kind": "run_started",
+      "node_id": null,
+      "payload": {}
+    },
+    {
+      "sequence": 77,
+      "kind": "graph_patched",
+      "node_id": null,
+      "payload": {
+        "trigger_event": 76,
+        "reason": "first frontier selected for index_directory",
+        "add": [
+          "list_directory"
+        ],
+        "connect": [],
+        "cancel": [],
+        "wait": [],
+        "resume": [],
+        "finish": false
+      }
+    },
+    {
+      "sequence": 78,
+      "kind": "task_started",
+      "node_id": "list_directory",
+      "payload": {
+        "skill": "list_directory",
+        "agent": "list_directory"
+      }
+    },
+    {
+      "sequence": 79,
+      "kind": "task_succeeded",
+      "node_id": "list_directory",
+      "payload": {
+        "paths": [
+          "papers_ipynb/attention_walkthrough.ipynb",
+          "papers_ipynb/dpo_walkthrough.ipynb",
+          "papers_ipynb/lora_walkthrough.ipynb"
+        ],
+        "count": 3
+      }
+    },
+    {
+      "sequence": 80,
+      "kind": "graph_patched",
+      "node_id": null,
+      "payload": {
+        "trigger_event": 79,
+        "reason": "directory outcome discovered concrete files; index them in parallel",
+        "add": [
+          "index_1",
+          "index_2",
+          "index_3"
+        ],
+        "connect": [
+          [
+            "list_directory",
+            "index_1"
+          ],
+          [
+            "list_directory",
+            "index_2"
+          ],
+          [
+            "list_directory",
+            "index_3"
+          ]
+        ],
+        "cancel": [],
+        "wait": [],
+        "resume": [],
+        "finish": false
+      }
+    },
+    {
+      "sequence": 81,
+      "kind": "task_started",
+      "node_id": "index_1",
+      "payload": {
+        "skill": "index_file",
+        "agent": "index_file"
+      }
+    },
+    {
+      "sequence": 82,
+      "kind": "task_started",
+      "node_id": "index_2",
+      "payload": {
+        "skill": "index_file",
+        "agent": "index_file"
+      }
+    },
+    {
+      "sequence": 83,
+      "kind": "task_started",
+      "node_id": "index_3",
+      "payload": {
+        "skill": "index_file",
+        "agent": "index_file"
+      }
+    },
+    {
+      "sequence": 84,
+      "kind": "task_succeeded",
+      "node_id": "index_1",
+      "payload": {
+        "source_uri": "file://<sandbox>/papers_ipynb/attention_walkthrough.ipynb",
+        "chunks": 3,
+        "record_ids": [
+          "mem_b4bcf942a84f46e9988a7a576d8f8da4",
+          "mem_1867fd52467849d0beb201176f123d6e",
+          "mem_5f69cca10968445894919dc690f3fc02"
+        ],
+        "document_id": "doc_376380e4e3fd5a1a1f5da401",
+        "document_version": 1,
+        "idempotent": false,
+        "preprocessing": "jupyter_notebook",
+        "source_words": 344,
+        "indexed_words": 222,
+        "provenance": {
+          "source_sha256": "390078e6dc5378215ab766ace4d80afacc66f53a06f686c6fa25f173a31ae692",
+          "prepared_sha256": "baadbc3d8d68c461bedbf17f42a3693480f8699f6580c883161b9c60c4513c73",
+          "excluded_words": 122,
+          "source_author": "local-indexer"
+        },
+        "manifest": [
+          {
+            "id": "mem_b4bcf942a84f46e9988a7a576d8f8da4",
+            "ordinal": 0,
+            "heading": "Attention Walkthrough",
+            "words": 120,
+            "text": "# Attention Walkthrough\n\nThis notebook is a synthetic fixture. It explains scaled dot-product attention step by step so retrieval can be scored against labelled queries. The prose here is prose; the code cells are code.\n\n## Scaled Dot-Product Attention\n\nThe attention operation computes a weighted average of the value rows, where the weights come from the softmax of the query-key inner products divided by the square root of the key dimension. The scale factor keeps the softmax in a range with usable gradients when the vectors get long.\n\n```python\nimport numpy as np\n\ndef attention(query, key, value):\n    scores = query @ key.T / np.sqrt(key.shape[-1])\n    weights = np.exp(scores - scores.max()) \n    weights = weights / weights.sum(axis=-1, keepdims=True)\n    return weights @ value\n```",
+            "segmentation": {
+              "mode": "ollama_topic_segmenter",
+              "model": "phi4:latest",
+              "block_words": 190,
+              "outcome": "suffix_rollover",
+              "suffix_start_char": 795,
+              "suffix_words": 70
+            },
+            "source_start_char": 0,
+            "source_end_char": 795,
+            "source_start_word": 0,
+            "source_end_word": 120
+          },
+          {
+            "id": "mem_1867fd52467849d0beb201176f123d6e",
+            "ordinal": 1,
+            "heading": "Multi-Head Attention",
+            "words": 70,
+            "text": "## Multi-Head Attention\n\nMulti-head attention runs the same operation in several projected subspaces in parallel. Each head sees the same tokens but through a different linear projection, which lets the model attend to distinct relationships at different positions.\n\n```python\ndef multi_head(query, key, value, heads):\n    parts = np.split(query, heads, axis=-1), np.split(key, heads, axis=-1), np.split(value, heads, axis=-1)\n    outs = [attention(q, k, v) for q, k, v in zip(*parts)]\n    return np.concatenate(outs, axis=-1)\n```",
+            "segmentation": {
+              "mode": "ollama_topic_segmenter",
+              "model": "phi4:latest",
+              "block_words": 70,
+              "outcome": "non_suffix_rejected_kept_as_block"
+            },
+            "source_start_char": 795,
+            "source_end_char": 1325,
+            "source_start_word": 120,
+            "source_end_word": 190
+          },
+          {
+            "id": "mem_5f69cca10968445894919dc690f3fc02",
+            "ordinal": 2,
+            "heading": "Positional Encoding",
+            "words": 32,
+            "text": "## Positional Encoding\n\nAttention on its own is permutation-invariant. Positional encodings add a stable signal per position so the model can distinguish token order. Sinusoidal encodings work; learned per-position embeddings also work.",
+            "segmentation": {
+              "mode": "ollama_topic_segmenter",
+              "model": "phi4:latest",
+              "block_words": 32,
+              "outcome": "below_semantic_floor"
+            },
+            "source_start_char": 1327,
+            "source_end_char": 1563,
+            "source_start_word": 190,
+            "source_end_word": 222
+          }
+        ]
+      }
+    },
+    {
+      "sequence": 85,
+      "kind": "graph_patched",
+      "node_id": null,
+      "payload": {
+        "trigger_event": 84,
+        "reason": "",
+        "add": [],
+        "connect": [],
+        "cancel": [],
+        "wait": [],
+        "resume": [],
+        "finish": false
+      }
+    },
+    {
+      "sequence": 86,
+      "kind": "task_succeeded",
+      "node_id": "index_2",
+      "payload": {
+        "source_uri": "file://<sandbox>/papers_ipynb/dpo_walkthrough.ipynb",
+        "chunks": 2,
+        "record_ids": [
+          "mem_731231ebec2445039428f92263f17882",
+          "mem_64c95b1f2471405ca5316000574a857a"
+        ],
+        "document_id": "doc_b20deca9977d554bd86aa07e",
+        "document_version": 1,
+        "idempotent": false,
+        "preprocessing": "jupyter_notebook",
+        "source_words": 263,
+        "indexed_words": 185,
+        "provenance": {
+          "source_sha256": "4e8d581975efe52264460c4d6c745f7a6779f83b79bec9d7438889645a7be9f0",
+          "prepared_sha256": "8643d0ca431709d5d3302e7a8ef00caa7f79d9a5f8dc3a9f0f839bce95d0ffc9",
+          "excluded_words": 78,
+          "source_author": "local-indexer"
+        },
+        "manifest": [
+          {
+            "id": "mem_731231ebec2445039428f92263f17882",
+            "ordinal": 0,
+            "heading": "DPO Walkthrough",
+            "words": 150,
+            "text": "# DPO Walkthrough\n\nDirect preference optimisation, worked through in prose and code. The claim: given preference pairs, you can shape a policy directly without training a scalar reward model first.\n\n## Why Skip the Reward Model\n\nThe reward model in RLHF is only ever used as a scalar signal that one completion is preferred over another. A closed-form substitution converts the preference-likelihood objective into a policy loss over the two completions directly, eliminating an entire training stage.\n\n```python\nimport numpy as np\n\ndef dpo_loss(logp_pi_yw, logp_pi_yl, logp_ref_yw, logp_ref_yl, beta=0.1):\n    delta_w = logp_pi_yw - logp_ref_yw\n    delta_l = logp_pi_yl - logp_ref_yl\n    return -np.log(1.0 / (1.0 + np.exp(-beta * (delta_w - delta_l))))\n```\n\n## Interpretation\n\nThe DPO loss upweights the log-probability of the preferred completion and downweights the dispreferred one, both relative to a fixed reference policy. The temperature beta controls how far the policy is allowed to drift from the reference during training.",
+            "segmentation": {
+              "mode": "ollama_topic_segmenter",
+              "model": "phi4:latest",
+              "block_words": 150,
+              "outcome": "non_suffix_rejected_kept_as_block"
+            },
+            "source_start_char": 0,
+            "source_end_char": 1035,
+            "source_start_word": 0,
+            "source_end_word": 150
+          },
+          {
+            "id": "mem_64c95b1f2471405ca5316000574a857a",
+            "ordinal": 1,
+            "heading": "Practical Notes",
+            "words": 35,
+            "text": "## Practical Notes\n\nTraining is stable across a wide temperature range. The reference policy is typically the supervised fine-tuned model. Learning rates should be small and schedules short — long schedules overfit the preference set.",
+            "segmentation": {
+              "mode": "ollama_topic_segmenter",
+              "model": "phi4:latest",
+              "block_words": 35,
+              "outcome": "below_semantic_floor"
+            },
+            "source_start_char": 1037,
+            "source_end_char": 1271,
+            "source_start_word": 150,
+            "source_end_word": 185
+          }
+        ]
+      }
+    },
+    {
+      "sequence": 87,
+      "kind": "graph_patched",
+      "node_id": null,
+      "payload": {
+        "trigger_event": 86,
+        "reason": "",
+        "add": [],
+        "connect": [],
+        "cancel": [],
+        "wait": [],
+        "resume": [],
+        "finish": false
+      }
+    },
+    {
+      "sequence": 88,
+      "kind": "task_succeeded",
+      "node_id": "index_3",
+      "payload": {
+        "source_uri": "file://<sandbox>/papers_ipynb/lora_walkthrough.ipynb",
+        "chunks": 3,
+        "record_ids": [
+          "mem_9334d556367948cc971ea13a52e5514b",
+          "mem_8a924c0f04ef4efbb3989d0695152b70",
+          "mem_b959fb8f95524c1b9238fda356a69f4b"
+        ],
+        "document_id": "doc_9555c329c801fa1d539eaea6",
+        "document_version": 1,
+        "idempotent": false,
+        "preprocessing": "jupyter_notebook",
+        "source_words": 277,
+        "indexed_words": 189,
+        "provenance": {
+          "source_sha256": "5afe5343b8d627c9c8302f8cd47f7769fe7244936779fbe7aa2fc65b65ce9f12",
+          "prepared_sha256": "8b27b25fd4b944b8048341179fddf2376d38c53902c38cd836459a275daa9cfc",
+          "excluded_words": 88,
+          "source_author": "local-indexer"
+        },
+        "manifest": [
+          {
+            "id": "mem_9334d556367948cc971ea13a52e5514b",
+            "ordinal": 0,
+            "heading": "LoRA Walkthrough",
+            "words": 91,
+            "text": "# LoRA Walkthrough\n\nThis notebook walks through low-rank adaptation. It is a synthetic fixture for testing structured extraction; the numbers below are illustrative, not measured.\n\n## The Additive Low-Rank Update\n\nGiven a frozen weight matrix W0, LoRA learns two smaller matrices A and B such that the effective weight during forward passes is W0 + A @ B. Only A and B receive gradients, which drops trainable-parameter counts by orders of magnitude.\n\n```python\nimport numpy as np\n\ndef lora_forward(x, W0, A, B):\n    return x @ (W0 + A @ B)\n```",
+            "segmentation": {
+              "mode": "ollama_topic_segmenter",
+              "model": "phi4:latest",
+              "block_words": 145,
+              "outcome": "suffix_rollover",
+              "suffix_start_char": 546,
+              "suffix_words": 54
+            },
+            "source_start_char": 0,
+            "source_end_char": 546,
+            "source_start_word": 0,
+            "source_end_word": 91
+          },
+          {
+            "id": "mem_8a924c0f04ef4efbb3989d0695152b70",
+            "ordinal": 1,
+            "heading": "Merging at Inference",
+            "words": 54,
+            "text": "## Merging at Inference\n\nBecause the update is additive, A @ B can be folded into W0 once training is done. That yields exactly the same computation as the base model at inference time — no extra parameters served, no extra latency.\n\n```python\ndef merge(W0, A, B):\n    return W0 + A @ B\n```",
+            "segmentation": {
+              "mode": "ollama_topic_segmenter",
+              "model": "phi4:latest",
+              "block_words": 54,
+              "outcome": "non_suffix_rejected_kept_as_block"
+            },
+            "source_start_char": 546,
+            "source_end_char": 836,
+            "source_start_word": 91,
+            "source_end_word": 145
+          },
+          {
+            "id": "mem_b959fb8f95524c1b9238fda356a69f4b",
+            "ordinal": 2,
+            "heading": "Choice of Rank",
+            "words": 44,
+            "text": "## Choice of Rank\n\nRanks of 4, 8, or 16 typically match full fine-tuning quality on many downstream tasks. Higher ranks help only when the task is far from the pretraining distribution, and even then the gains are modest against the extra parameter count.",
+            "segmentation": {
+              "mode": "ollama_topic_segmenter",
+              "model": "phi4:latest",
+              "block_words": 44,
+              "outcome": "non_suffix_rejected_kept_as_block"
+            },
+            "source_start_char": 838,
+            "source_end_char": 1093,
+            "source_start_word": 145,
+            "source_end_word": 189
+          }
+        ]
+      }
+    },
+    {
+      "sequence": 89,
+      "kind": "graph_patched",
+      "node_id": null,
+      "payload": {
+        "trigger_event": 88,
+        "reason": "all discovered documents reached a terminal state",
+        "add": [
+          "answer"
+        ],
+        "connect": [
+          [
+            "index_1",
+            "answer"
+          ],
+          [
+            "index_2",
+            "answer"
+          ],
+          [
+            "index_3",
+            "answer"
+          ],
+          [
+            "list_directory",
+            "answer"
+          ]
+        ],
+        "cancel": [],
+        "wait": [],
+        "resume": [],
+        "finish": false
+      }
+    },
+    {
+      "sequence": 90,
+      "kind": "task_started",
+      "node_id": "answer",
+      "payload": {
+        "skill": "answer_with_evidence",
+        "agent": "answer_with_evidence"
+      }
+    },
+    {
+      "sequence": 91,
+      "kind": "task_succeeded",
+      "node_id": "answer",
+      "payload": {
+        "answer": "Based on the index reports, the `.ipynb` files under `papers_ipynb/` have been indexed as follows:",
+        "provider": "gemini_1",
+        "model": "gemini-3.5-flash",
+        "evidence_count": 3
+      }
+    },
+    {
+      "sequence": 92,
+      "kind": "graph_patched",
+      "node_id": null,
+      "payload": {
+        "trigger_event": 91,
+        "reason": "grounded answer produced",
+        "add": [],
+        "connect": [],
+        "cancel": [],
+        "wait": [],
+        "resume": [],
+        "finish": true
+      }
+    }
+  ]
+}

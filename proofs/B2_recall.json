@@ -1,0 +1,247 @@
+{
+  "run_id": "run-a62473823231",
+  "status": "completed",
+  "answer": "You told me that your favourite index format is FAISS-HNSW (api://agent/runs).",
+  "provider": "gemini_1",
+  "model": "gemini-3.5-flash",
+  "graph": {
+    "finished": true,
+    "nodes": {
+      "answer": {
+        "id": "answer",
+        "skill": "answer_with_evidence",
+        "input": {
+          "query": "What index format do I prefer?"
+        },
+        "metadata": {},
+        "state": "succeeded",
+        "result": {
+          "answer": "You told me that your favourite index format is FAISS-HNSW (api://agent/runs).",
+          "provider": "gemini_1",
+          "model": "gemini-3.5-flash",
+          "evidence_count": 5
+        }
+      },
+      "recall": {
+        "id": "recall",
+        "skill": "memory_recall",
+        "input": {
+          "query": "What index format do I prefer?"
+        },
+        "metadata": {},
+        "state": "succeeded",
+        "result": {
+          "hits": [
+            {
+              "id": "mem_f83d0ef43f0f42909a9a2b7b2d0c2bb7",
+              "kind": "fact",
+              "text": "Please remember this: my favourite index format is FAISS-HNSW.",
+              "sources": [
+                "api://agent/runs"
+              ]
+            },
+            {
+              "id": "mem_4607946e609c4b88b3b04601b586670c",
+              "kind": "episode",
+              "text": "Please remember this: my favourite index format is FAISS-HNSW.",
+              "sources": [
+                "api://agent/runs"
+              ]
+            },
+            {
+              "id": "mem_047e712abc4e4247a4fdcbd7bbbdf94e",
+              "kind": "episode",
+              "text": "You told me that your favourite index format is FAISS-HNSW (api://agent/runs). I have recorded this preference.",
+              "sources": [
+                "run://run-4fbcfb9146cd/answer"
+              ]
+            },
+            {
+              "id": "mem_bfaf5107af2f4b4c86acc945ad999960",
+              "kind": "episode",
+              "text": "Search for 'Python asyncio best practices', read the top 3 results, and give me a short numbered list of the advice they agree on.",
+              "sources": [
+                "api://agent/runs"
+              ]
+            },
+            {
+              "id": "mem_68e944a78c7f45cebcc9c292d1bb9963",
+              "kind": "episode",
+              "text": "Based on the provided sources, here is a short numbered list of the core advice and principles they agree on regarding Python's `async",
+              "sources": [
+                "run://run-ed9a5348dd22/answer"
+              ]
+            }
+          ]
+        }
+      }
+    },
+    "edges": [
+      [
+        "recall",
+        "answer"
+      ]
+    ]
+  },
+  "trace": {
+    "planner": {
+      "mode": "deterministic"
+    },
+    "agents": {
+      "answer": {
+        "agent": "answer_with_evidence",
+        "skill": "answer_with_evidence",
+        "state": "succeeded",
+        "provider": "gemini_1",
+        "model": "gemini-3.5-flash"
+      },
+      "recall": {
+        "agent": "memory_recall",
+        "skill": "memory_recall",
+        "state": "succeeded",
+        "provider": null,
+        "model": null
+      }
+    }
+  },
+  "events": [
+    {
+      "sequence": 32,
+      "kind": "run_started",
+      "node_id": null,
+      "payload": {}
+    },
+    {
+      "sequence": 33,
+      "kind": "graph_patched",
+      "node_id": null,
+      "payload": {
+        "trigger_event": 32,
+        "reason": "first frontier selected for memory",
+        "add": [
+          "recall"
+        ],
+        "connect": [],
+        "cancel": [],
+        "wait": [],
+        "resume": [],
+        "finish": false
+      }
+    },
+    {
+      "sequence": 34,
+      "kind": "task_started",
+      "node_id": "recall",
+      "payload": {
+        "skill": "memory_recall",
+        "agent": "memory_recall"
+      }
+    },
+    {
+      "sequence": 35,
+      "kind": "task_succeeded",
+      "node_id": "recall",
+      "payload": {
+        "hits": [
+          {
+            "id": "mem_f83d0ef43f0f42909a9a2b7b2d0c2bb7",
+            "kind": "fact",
+            "text": "Please remember this: my favourite index format is FAISS-HNSW.",
+            "sources": [
+              "api://agent/runs"
+            ]
+          },
+          {
+            "id": "mem_4607946e609c4b88b3b04601b586670c",
+            "kind": "episode",
+            "text": "Please remember this: my favourite index format is FAISS-HNSW.",
+            "sources": [
+              "api://agent/runs"
+            ]
+          },
+          {
+            "id": "mem_047e712abc4e4247a4fdcbd7bbbdf94e",
+            "kind": "episode",
+            "text": "You told me that your favourite index format is FAISS-HNSW (api://agent/runs). I have recorded this preference.",
+            "sources": [
+              "run://run-4fbcfb9146cd/answer"
+            ]
+          },
+          {
+            "id": "mem_bfaf5107af2f4b4c86acc945ad999960",
+            "kind": "episode",
+            "text": "Search for 'Python asyncio best practices', read the top 3 results, and give me a short numbered list of the advice they agree on.",
+            "sources": [
+              "api://agent/runs"
+            ]
+          },
+          {
+            "id": "mem_68e944a78c7f45cebcc9c292d1bb9963",
+            "kind": "episode",
+            "text": "Based on the provided sources, here is a short numbered list of the core advice and principles they agree on regarding Python's `async",
+            "sources": [
+              "run://run-ed9a5348dd22/answer"
+            ]
+          }
+        ]
+      }
+    },
+    {
+      "sequence": 36,
+      "kind": "graph_patched",
+      "node_id": null,
+      "payload": {
+        "trigger_event": 35,
+        "reason": "authorized retrieval completed",
+        "add": [
+          "answer"
+        ],
+        "connect": [
+          [
+            "recall",
+            "answer"
+          ]
+        ],
+        "cancel": [],
+        "wait": [],
+        "resume": [],
+        "finish": false
+      }
+    },
+    {
+      "sequence": 37,
+      "kind": "task_started",
+      "node_id": "answer",
+      "payload": {
+        "skill": "answer_with_evidence",
+        "agent": "answer_with_evidence"
+      }
+    },
+    {
+      "sequence": 38,
+      "kind": "task_succeeded",
+      "node_id": "answer",
+      "payload": {
+        "answer": "You told me that your favourite index format is FAISS-HNSW (api://agent/runs).",
+        "provider": "gemini_1",
+        "model": "gemini-3.5-flash",
+        "evidence_count": 5
+      }
+    },
+    {
+      "sequence": 39,
+      "kind": "graph_patched",
+      "node_id": null,
+      "payload": {
+        "trigger_event": 38,
+        "reason": "grounded answer produced",
+        "add": [],
+        "connect": [],
+        "cancel": [],
+        "wait": [],
+        "resume": [],
+        "finish": true
+      }
+    }
+  ]
+}

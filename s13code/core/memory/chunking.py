@@ -16,6 +16,7 @@ from typing import Protocol
 from urllib.request import Request, urlopen
 
 from .embeddings import Embedder
+from .extraction import prepare_ipynb, prepare_latex, sniff_document_type
 
 
 @dataclass(frozen=True)
@@ -38,10 +39,20 @@ class DocumentChunk:
 def prepare_markdown(markdown: str) -> tuple[str, str]:
     """Remove a known document wrapper without pretending it is content.
 
+    Three real document types are recognised before Rohan V2 sees the text:
+    arXiv LaTeX source (``.tex``), Jupyter notebooks (``.ipynb`` JSON), and
+    saved arXiv abstract *pages*.  Every other input passes through unchanged
+    so the boundary logic in :func:`semantic_chunks` is not affected.
+
     The Session 7 paper corpus contains saved arXiv abstract *pages*, not full
     papers.  Their useful region begins at the paper-title heading and ends
-    before submission history. Other Markdown passes through unchanged.
+    before submission history.
     """
+    kind = sniff_document_type(markdown)
+    if kind == "latex":
+        return prepare_latex(markdown), "latex_source"
+    if kind == "jupyter":
+        return prepare_ipynb(markdown), "jupyter_notebook"
     abstract_at = markdown.find("> Abstract:")
     history_at = markdown.find("## Submission history")
     if abstract_at >= 0 and history_at > abstract_at:

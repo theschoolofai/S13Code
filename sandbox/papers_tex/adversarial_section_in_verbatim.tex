@@ -1,0 +1,39 @@
+% Adversarial LaTeX fixture: a fake \section{...} lives inside a verbatim
+% block. A naive extractor that only rewrites \section{...} → # heading
+% (without first stripping verbatim environments) would treat the fake
+% heading as a real topic boundary and let Rohan V2 chunk on it. The
+% shipped prepare_latex removes verbatim before the rewrite pass, so the
+% fake heading is dropped along with the rest of the verbatim body.
+\documentclass{article}
+
+\title{Adversarial Fixture: Section Command Inside Verbatim}
+\author{Synthetic Author Five}
+
+\begin{document}
+\maketitle
+
+\section{Real Introduction Heading}
+
+The paragraph below the real introduction heading is the only prose the
+extractor should keep from this document, together with the section
+title itself and the conclusion further down. Everything inside the
+verbatim block is quoted source code and MUST NOT appear as document
+content in the prepared output.
+
+\begin{verbatim}
+% The following two lines look like real section commands but they are
+% quoted LaTeX source, not structural document commands.
+\section{Fake Boundary The Extractor Must Not Rewrite}
+This paragraph is the body of the fake section. If the extractor
+rewrites the fake section command into a Markdown heading, Rohan V2
+will happily split the document at this fake boundary.
+\end{verbatim}
+
+\section{Real Conclusion Heading}
+
+The conclusion is the second and final real heading in the document.
+A correct extractor produces exactly two Markdown headings — the real
+introduction and this conclusion — and neither the fake section title
+nor its paragraph body appear in the prepared text.
+
+\end{document}
