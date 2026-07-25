@@ -1,0 +1,59 @@
+% Synthetic LaTeX fixture describing low-rank adaptation.
+\documentclass{article}
+\usepackage{amsmath}
+\usepackage{cite}
+
+\title{Low-Rank Adaptation for Efficient Fine-Tuning}
+\author{Synthetic Author Three}
+
+\begin{document}
+\maketitle
+
+\begin{abstract}
+Fine-tuning a large pretrained model by updating every weight is
+expensive. We propose a low-rank additive adapter that freezes the base
+weights and trains a rank-$r$ decomposition of the update. Storage per
+downstream task drops by orders of magnitude while task quality is
+preserved.
+\end{abstract}
+
+\section{Introduction}
+Pretrained language models are now large enough that fully fine-tuning
+one for every downstream task is uneconomical. Adapter methods, prefix
+tuning, and prompt tuning each reduce the number of trainable
+parameters, but their inference paths and their expressiveness vary.
+This work asks whether a very small additive update, constrained to
+low rank, is sufficient to reach full fine-tuning quality on a broad
+set of tasks.
+
+\section{Method}
+For a frozen weight matrix $W_0 \in \mathbb{R}^{d \times k}$ we learn two
+smaller matrices $A \in \mathbb{R}^{d \times r}$ and $B \in
+\mathbb{R}^{r \times k}$ and use $W_0 + AB$ during forward passes. Only
+$A$ and $B$ receive gradients. The rank $r$ is a hyperparameter well
+below both $d$ and $k$; a typical choice is $r \in \{4, 8, 16\}$.
+
+\subsection{Merging at Inference}
+Because the update is additive and low-rank, $AB$ can be folded into
+$W_0$ before deployment. This keeps the inference-time computation
+identical to the base model — no extra latency and no extra parameters
+served — while allowing per-task adaptations to be loaded on demand.
+
+\section{Experiments}
+We evaluate on synthetic classification and generation tasks. LoRA
+matches full fine-tuning quality on every task, while training in a
+fraction of the memory footprint and storing only the two adapter
+matrices per task.
+
+\section{Discussion}
+The empirical result is that the useful direction of the update lies in
+a very low-dimensional subspace of the weight matrix. That is a strong
+claim about the geometry of task adaptation, and it aligns with prior
+observations that fine-tuning updates are inherently low-rank.
+
+\section{Conclusion}
+Low-rank adaptation is a simple, effective, and inference-neutral way
+to serve many tasks from one base model. The adapter matrices are the
+only per-task artifact and can be swapped at request time.
+
+\end{document}

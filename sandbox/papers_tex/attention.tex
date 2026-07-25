@@ -1,0 +1,84 @@
+% Synthetic LaTeX fixture for the S13 semantic extraction proof.
+% This is not an arXiv paper; it paraphrases the shape and vocabulary of
+% one so retrieval can be scored against labelled queries.
+\documentclass{article}
+\usepackage{amsmath}
+\usepackage{cite}
+
+\title{Attention as the Sole Building Block for Sequence Transduction}
+\author{Synthetic Author One \and Synthetic Author Two}
+
+\begin{document}
+\maketitle
+
+\begin{abstract}
+We describe a sequence-transduction architecture that dispenses with
+recurrence and convolutions entirely and instead relies on attention.
+The model is faster to train and reaches competitive quality on
+translation benchmarks. This preprint is synthetic and exists only as a
+fixture for testing structured-source extraction.
+\end{abstract}
+
+\section{Introduction}
+Recurrent networks are inherently sequential: each output step depends
+on the previous hidden state, which prevents parallelisation across
+positions. Convolutional models relax this constraint but pay a growing
+cost as the distance between positions increases. We instead build the
+whole encoder and decoder out of self-attention layers so that every
+position can be updated in parallel while still attending directly to
+every other position \cite{fake2017}.
+
+\section{Model Architecture}
+The encoder is a stack of six identical layers. Each layer has a
+multi-head self-attention sub-layer followed by a position-wise feed
+forward sub-layer, with residual connections around each sub-layer and
+a layer-normalisation step afterwards. The decoder adds a second
+sub-layer that attends to the encoder output.
+
+\subsection{Scaled Dot-Product Attention}
+Attention computes a weighted sum of values, where the weight for each
+value comes from a compatibility function of the query with the
+corresponding key. We use scaled dot-product attention:
+
+\begin{equation}
+\text{Attention}(Q, K, V) = \text{softmax}\!\left(\frac{QK^{\top}}{\sqrt{d_k}}\right) V
+\end{equation}
+
+The scale factor $1/\sqrt{d_k}$ counteracts the tendency of large-magnitude
+dot products to push the softmax into regions with very small gradients.
+
+\subsection{Multi-Head Attention}
+Instead of one attention function on the full-dimensional queries, keys
+and values, we linearly project them into $h$ subspaces, apply attention
+in each, and concatenate the results. This lets the model attend jointly
+to information from different representation subspaces at different
+positions.
+
+\section{Training}
+We train on a synthetic parallel corpus. Optimisation uses Adam with a
+warmup-then-decay schedule for the learning rate; label smoothing of
+$0.1$ regularises the softmax output. Regularisation also includes
+dropout on the sub-layer outputs and on the sums of embeddings and
+positional encodings.
+
+\section{Results}
+On the synthetic translation task the attention-only model matches the
+best recurrent baseline in BLEU while training in less wall-clock time.
+Ablations remove multi-head attention, replace scaled dot-product with
+additive attention, and vary model depth; each ablation moves BLEU by
+less than one point but the multi-head component is the largest single
+contributor.
+
+\section{Conclusion}
+Attention alone is a viable primitive for sequence transduction. The
+approach removes the sequential bottleneck of recurrence while keeping
+constant path length between any two positions. Future work will
+explore attention over non-text modalities.
+
+\begin{thebibliography}{9}
+\bibitem{fake2017} Synthetic Author One. Placeholder reference used to
+prove that the ``thebibliography'' environment is stripped by the
+extractor. If this line appears in a chunk, the extractor is broken.
+\end{thebibliography}
+
+\end{document}

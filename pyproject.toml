@@ -38,6 +38,10 @@ target-version = "py311"
 extend-exclude = [
     "s13code/core/a2a_adapter/a2a_s13_pb2.py",
     "s13code/core/a2a_adapter/a2a_s13_pb2_grpc.py",
+    # Notebook fixtures are test payloads, not source; their code cells are
+    # intentionally illustrative (numpy imports read from a docstring, no
+    # execution) and must survive extraction byte-for-byte.
+    "sandbox/papers_ipynb",
 ]
 
 [tool.ruff.lint]
