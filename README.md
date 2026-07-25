@@ -297,8 +297,9 @@ prompts — a Paris run produced four overlapping weather searches before conver
 sufficiency is judged from a 240-character excerpt per node. Node `input` is not schema
 constrained, since task input is free-form by contract; the strict parser remains the only
 authority on shape. And because `DeterministicPlanner`'s closing rules match hardcoded node
-id prefixes, they cannot recognise an adaptively named frontier; a general terminal rule now
-answers once every planned task has landed, but the two planners remain only loosely joined.
+id prefixes, they cannot recognise an adaptively named frontier; a terminal rule now answers
+once every planned task has landed, gated on `S13_PLANNER_LLM` so it cannot alter the
+deterministic path, but the two planners remain only loosely joined.
 
 ## License
 

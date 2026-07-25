@@ -122,6 +122,7 @@ class S13Runtime:
 
         runtime = self
         mode, initial_frontier = _work_intent(prompt)
+        adaptive_planner = os.getenv("S13_PLANNER_LLM", "0").lower() in {"1", "true", "yes"}
         explicit_memory = bool(re.search(
             r"\b(remember|save (?:this|that)|keep (?:this|that) in mind|correction:)\b", prompt, re.IGNORECASE
         ))
@@ -213,7 +214,9 @@ class S13Runtime:
                 # An adaptively planned graph names its own nodes, so none of the
                 # id-prefixed rules above can recognise its frontier. Once every
                 # planned task has landed and nothing answers the goal, answer.
-                if "answer" not in graph.nodes and event.kind in {"task_succeeded", "task_failed"}:
+                # Gated: without the adaptive planner every frontier is one this
+                # chain named itself, so this rule must not alter that path.
+                if adaptive_planner and "answer" not in graph.nodes and event.kind in {"task_succeeded", "task_failed"}:
                     work = [node for node_id, node in graph.nodes.items() if node_id != "answer"]
                     if work and all(node["state"] in {"succeeded", "failed", "cancelled"} for node in work):
                         return self.answer_patch(graph, reason="all planned work reached a terminal state")
@@ -410,7 +413,7 @@ class S13Runtime:
 
         deterministic = DeterministicPlanner()
         planner: Any = deterministic
-        if os.getenv("S13_PLANNER_LLM", "0").lower() in {"1", "true", "yes"}:
+        if adaptive_planner:
             planner = ConstrainedGraphPatchPlanner(llm, deterministic, goal=prompt)
         role_workers = {role: run_role for role in ("distiller", "summariser", "formatter", "coder_validator")}
         report = await LiveGraphExecutor(self.graph, planner, {
