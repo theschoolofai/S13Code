@@ -17,6 +17,7 @@ from typing import Any
 from s13code.core.live_graph import GraphPatch, GraphStore, LiveGraphExecutor, TaskSpec
 from s13code.core.memory import MemoryKind, MemoryRecord, MemoryScope, MemoryStore, Principal, SourceRef
 from s13code.core.memory.embeddings import OllamaNomicEmbedder
+from s13code.go_peer import GoPeerClient, GoPeerError, delegate_text
 from s13code.planner import ConstrainedGraphPatchPlanner
 from s13code.tools import fetch_url, sandbox_files, sandbox_path, web_search
 
@@ -76,6 +77,15 @@ def _work_intent(prompt: str) -> tuple[str, list[TaskSpec]]:
             TaskSpec("search_weather", "researcher",
                      {"query": "Tokyo Saturday weather forecast", "max_results": 3}, {"agent": "weather_researcher"}),
         ]
+    go_delegate = re.match(r"^\s*delegate\s+to\s+go\s+peer\s*:", prompt, re.IGNORECASE)
+    if go_delegate:
+        return "go_a2a", [TaskSpec("go_peer", "go_a2a_delegate", {"text": delegate_text(prompt)})]
+    redact = re.match(r"^\s*redact(?:\s+pii)?(?:\s+from)?\s*:\s*(.*)$", prompt, re.IGNORECASE | re.DOTALL)
+    if redact:
+        # Route to the Go peer's redact skill via its in-band "redact:" directive;
+        # only the text crosses the boundary, never memory or scope.
+        body = redact.group(1).strip()
+        return "pii_redact", [TaskSpec("redactor", "go_a2a_delegate", {"text": f"redact: {body}"})]
     return "memory", [TaskSpec("recall", "memory_recall", {"query": prompt})]
 
 
@@ -202,6 +212,10 @@ class S13Runtime:
                                       connect=(("distill", "validate"),), reason="validate city structure before answering")
                 if mode == "structured_population" and event.node_id == "validate":
                     return self.answer_patch(graph, reason="structured population fields validated")
+                if mode == "go_a2a" and event.node_id == "go_peer":
+                    return self.answer_patch(graph, reason="Go A2A peer reached a terminal outcome")
+                if mode == "pii_redact" and event.node_id == "redactor":
+                    return self.answer_patch(graph, reason="redactor returned sanitized text")
                 if event.kind == "task_failed" and event.node_id != "answer":
                     work = [node for node_id, node in graph.nodes.items() if node_id != "answer"]
                     if work and all(node["state"] in {"succeeded", "failed", "cancelled"} for node in work):
@@ -272,6 +286,16 @@ class S13Runtime:
                 elif node["skill"] == "create_reminder" and result.get("artifacts"):
                     evidence.append({"text": "Calendar reminders created: " + ", ".join(result["artifacts"]),
                                      "sources": result["artifacts"], "kind": "calendar_artifact"})
+                elif node["skill"] == "go_a2a_delegate":
+                    if result.get("text") and not result.get("locally_cancelled") and not result.get("discarded_late_completion"):
+                        evidence.append({
+                            "text": result["text"],
+                            "sources": [result.get("source", f"a2a://go-peer/{result.get('id', node_id)}")],
+                            "kind": "a2a_remote",
+                        })
+                    elif result.get("error") or node["state"] == "failed":
+                        evidence.append({"text": result.get("error", "go peer failed"),
+                                         "sources": [f"graph://{run_id}/{node_id}"], "kind": "failure"})
                 elif node["state"] == "failed":
                     evidence.append({"text": result.get("error", "task failed"),
                                      "sources": [f"graph://{run_id}/{node_id}"], "kind": "failure"})
@@ -401,6 +425,21 @@ class S13Runtime:
             return {**hits, "text": result.get("text", ""), "provider": result.get("provider"),
                     "model": result.get("model"), "agent": "retriever"}
 
+        async def run_go_peer(task: TaskSpec) -> dict[str, Any]:
+            """Delegate explicit task text to the Go A2A peer — never pass memory or credentials."""
+            peer = GoPeerClient.from_env()
+            if peer is None:
+                raise GoPeerError("S13_A2A_GO_PEER is not configured")
+            # Only the task body crosses the boundary; scope/memory stay local.
+            remote_text = str(task.input.get("text") or "")
+            result = await peer.run(remote_text)
+            state = str((result.get("status") or {}).get("state", ""))
+            if result.get("discarded_late_completion") or result.get("locally_cancelled"):
+                return {**result, "text": "", "agent": "go_peer"}
+            if state == "failed":
+                raise GoPeerError(result.get("text") or "Go peer task failed")
+            return {**result, "agent": "go_peer"}
+
         deterministic = DeterministicPlanner()
         planner: Any = deterministic
         if os.getenv("S13_PLANNER_LLM", "0").lower() in {"1", "true", "yes"}:
@@ -410,6 +449,7 @@ class S13Runtime:
             "memory_recall": recall, "remember_explicit_fact": remember_explicit,
             "web_search": run_search, "fetch_url": run_fetch, "index_file": run_index,
             "list_directory": list_directory, "read_file": run_read_file, "create_reminder": create_reminder,
+            "go_a2a_delegate": run_go_peer,
             "answer_with_evidence": answer, "researcher": run_researcher, "retriever": run_retriever, **role_workers,
         }, max_workers=int(os.getenv("S13_MAX_WORKERS", "4"))).run(run_id, resume=resume)
         snapshot = self.graph.snapshot(run_id)

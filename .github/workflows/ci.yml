@@ -15,3 +15,27 @@ jobs:
       - run: uv sync --locked --dev
       - run: uv run ruff check .
       - run: uv run pytest -q
+
+  go-peer:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: examples/a2a-peer-go/go.mod
+          cache-dependency-path: examples/a2a-peer-go/go.sum
+      - uses: astral-sh/setup-uv@v6
+        with:
+          enable-cache: true
+      - run: uv sync --locked --dev
+      - name: Go peer unit tests
+        working-directory: examples/a2a-peer-go
+        run: go test ./...
+      - name: Python ↔ Go A2A integration
+        env:
+          S13_REQUIRE_GO_PEER: "1"
+        run: uv run pytest -m go_peer -q
+      - name: Proof script checklist
+        env:
+          S13_REQUIRE_GO_PEER: "1"
+        run: uv run python scripts/prove_go_a2a_peer.py
