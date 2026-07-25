@@ -11,7 +11,7 @@ import json
 
 import pytest
 
-from s13code.core.live_graph import Event, GraphPatch, GraphSnapshot
+from s13code.core.live_graph import Event, GraphPatch, GraphSnapshot, TaskSpec
 from s13code.planner import JSON_RESPONSE_FORMAT, ConstrainedGraphPatchPlanner
 
 PATCH = {"add": [{"id": "research_paris", "role": "researcher",
@@ -178,3 +178,71 @@ async def test_an_illegal_patch_falls_back_instead_of_ending_the_run(patch, grap
     result = await subject.plan(graph, started())
     assert fallback.calls == 1, why
     assert result.reason == "deterministic frontier"
+
+
+# --- live graph track invariants, on the adaptively planned path -------------
+
+@pytest.mark.asyncio
+async def test_a_planned_node_does_not_exist_before_the_outcome_that_earns_it(tmp_path):
+    """A node the model proposes must not appear until its input has landed."""
+    from s13code.core.live_graph import GraphStore, LiveGraphExecutor
+
+    store = GraphStore(tmp_path / "graph.db")
+    mid_run: dict[str, set[str]] = {}
+    replies = iter([
+        json.dumps({"add": [{"id": "search", "role": "researcher", "input": {"query": "when"}}],
+                    "reason": "start from the goal"}),
+        json.dumps({"add": [{"id": "answer", "role": "formatter", "input": {}}],
+                    "connect": [["search", "answer"]], "reason": "evidence landed"}),
+        json.dumps({"finish": True, "reason": "answered"}),
+    ])
+
+    async def llm(prompt: str, system: str, **options):
+        return {"text": next(replies), "provider": "test", "model": "test"}
+
+    async def worker(task):
+        # Observed while this task is still running, before its outcome exists.
+        mid_run[task.id] = set(store.snapshot("inv-frontier").nodes)
+        return {"text": "1889"}
+
+    subject = ConstrainedGraphPatchPlanner(llm, Fallback(), goal="which is older")
+    await LiveGraphExecutor(store, subject, {"researcher": worker, "formatter": worker}).run("inv-frontier")
+
+    assert "answer" not in mid_run["search"], "the answer node existed before its input landed"
+    final = store.snapshot("inv-frontier")
+    assert "answer" in final.nodes
+    assert ("search", "answer") in [tuple(edge) for edge in final.edges]
+
+
+@pytest.mark.asyncio
+async def test_a_late_result_from_a_cancelled_planned_node_never_lands(tmp_path):
+    """A cancelled branch that finishes anyway must not rejoin the graph."""
+    from s13code.core.live_graph import GraphStore
+    from s13code.core.live_graph.store import GraphMutationError
+
+    store = GraphStore(tmp_path / "graph.db")
+    store.start("inv-cancel", context={})
+    started = store.latest_event("inv-cancel")
+    speculative = TaskSpec("speculative", "researcher", {"query": "slow branch"})
+    store.apply_patch("inv-cancel", GraphPatch(add=(speculative,), reason="model proposed a branch"),
+                      trigger_event=started.sequence)
+    store.mark_running("inv-cancel", [speculative])
+    assert store.node_state("inv-cancel", "speculative") == "running"
+
+    outcome = store.record_outcome("inv-cancel", "speculative", True, {"text": "in flight"})
+    store.apply_patch("inv-cancel", GraphPatch(add=(TaskSpec("other", "researcher", {"query": "q"}),),
+                                               reason="second branch"), trigger_event=outcome.sequence)
+    other = TaskSpec("other", "researcher", {"query": "q"})
+    store.mark_running("inv-cancel", [other])
+    store.apply_patch("inv-cancel", GraphPatch(cancel=("other",), reason="a better branch won"),
+                      trigger_event=outcome.sequence + 1)
+    assert store.node_state("inv-cancel", "other") == "cancelled"
+
+    # The cancelled worker finishes a moment later and offers its result.
+    with pytest.raises(GraphMutationError) as refused:
+        store.record_outcome("inv-cancel", "other", True, {"text": "late result"})
+    assert "not running" in str(refused.value)
+
+    node = store.snapshot("inv-cancel").nodes["other"]
+    assert node["state"] == "cancelled"
+    assert not node.get("result"), "a cancelled node must carry no result"

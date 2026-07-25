@@ -256,13 +256,29 @@ used as a node id, a shell command smuggled in an extra key, a research node wit
 string (which would have raised `KeyError` inside the worker), and a truncated reply, which
 is now refused rather than half-planned because `stop_reason` finally reaches the caller.
 
+**Track invariants, proved on the adaptively planned path.** The graph already guards both;
+what was untested is the new path, where nodes are named by a model rather than by the
+id-prefixed rules.
+
+*Future nodes do not exist before their inputs.*
+`test_a_planned_node_does_not_exist_before_the_outcome_that_earns_it` snapshots the graph
+from inside the running `search` worker and asserts `answer` is absent, then asserts it
+exists with the edge `search -> answer` once the outcome has landed. The model proposes
+`answer` in response to `task_succeeded`, so it cannot precede the evidence that earns it.
+
+*Cancelled work does not leak a late result.*
+`test_a_late_result_from_a_cancelled_planned_node_never_lands` cancels a model-proposed
+branch while it is running, then offers the outcome it would have produced a moment later.
+`GraphStore.record_outcome` updates only rows still in `running`, so the write affects no
+rows and raises `GraphMutationError`. The node stays `cancelled` and carries no result.
+
 **Reproduce from a fresh checkout.**
 
 ```bash
 # 1. deterministic proofs, no provider quota spent
 uv sync
 uv run ruff check .
-uv run pytest -q                     # 63 passed (44 baseline + 19 new)
+uv run pytest -q                     # 65 passed (44 baseline + 21 new)
 uv run pytest -q tests/test_adaptive_planner.py
 
 # 2. live run: start glc_v3 on 8111 and Ollama first, then
