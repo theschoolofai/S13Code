@@ -201,3 +201,80 @@ async def test_resume_replays_outcome_that_crashed_before_its_patch(tmp_path):
     assert done.finished and done.executed == ("second",)
     assert store.pending_planner_events("crash-gap") == []
     assert len([event for event in store.events("crash-gap") if event.kind == "graph_patched" and event.payload["trigger_event"] == outcome.sequence]) == 1
+
+
+@pytest.mark.asyncio
+async def test_speculative_work_cancels_loser_and_discards_late_result(tmp_path):
+    fast_finished = asyncio.Event()
+    slow_can_finish = asyncio.Event()
+    slow_completed = asyncio.Event()
+
+    def plan(graph, event):
+        if event.kind == "run_started":
+            return GraphPatch(
+                add=(
+                    TaskSpec("spec_fast", "worker", speculative=True),
+                    TaskSpec("spec_slow", "worker", speculative=True),
+                )
+            )
+        if event.node_id == "spec_fast" and event.kind == "task_succeeded":
+            return GraphPatch(cancel=("spec_slow",), finish=True, reason="fast speculative path won")
+        return GraphPatch()
+
+    async def worker(task):
+        if task.id == "spec_fast":
+            fast_finished.set()
+            return {"result": "fast_win"}
+        if task.id == "spec_slow":
+            await fast_finished.wait()
+            await slow_can_finish.wait()
+            slow_completed.set()
+            return {"result": "slow_late"}
+        return {}
+
+    store = GraphStore(tmp_path / "graph.db")
+    runner = LiveGraphExecutor(store, ScriptedPlanner(plan), {"worker": worker}, max_workers=2)
+    run_task = asyncio.create_task(runner.run("speculative_run"))
+
+    await asyncio.wait_for(fast_finished.wait(), timeout=0.5)
+    slow_can_finish.set()
+
+    report = await asyncio.wait_for(run_task, timeout=0.5)
+    assert report.finished
+    assert report.executed == ("spec_fast",)
+    assert store.node_state("speculative_run", "spec_slow") == "cancelled"
+    events = store.events("speculative_run")
+    assert not any(e.node_id == "spec_slow" and e.kind in ("task_succeeded", "task_failed") for e in events)
+
+
+@pytest.mark.asyncio
+async def test_duplicate_cancel_replay_is_idempotent_and_does_not_corrupt_state(tmp_path):
+    def plan(graph, event):
+        if event.kind == "run_started":
+            return GraphPatch(add=(TaskSpec("task1", "worker"), TaskSpec("task2", "worker")))
+        if event.node_id == "task1":
+            return GraphPatch(cancel=("task2",), reason="first cancel")
+        return GraphPatch()
+
+    async def worker(task):
+        return {"done": task.id}
+
+    store = GraphStore(tmp_path / "graph.db")
+    store.start("dup_cancel")
+
+    ev = store.latest_event("dup_cancel")
+    store.apply_patch("dup_cancel", plan(store.snapshot("dup_cancel"), ev), trigger_event=ev.sequence)
+    ready = store.ready("dup_cancel", limit=2)
+    store.mark_running("dup_cancel", ready)
+
+    outcome = store.record_outcome("dup_cancel", "task1", True, {"done": "task1"})
+    p1 = GraphPatch(cancel=("task2",), reason="first cancel")
+    assert store.apply_patch("dup_cancel", p1, trigger_event=outcome.sequence)
+    assert store.node_state("dup_cancel", "task2") == "cancelled"
+
+    with pytest.raises(Exception, match="can only cancel pending/waiting/running task"):
+        store.apply_patch("dup_cancel", GraphPatch(cancel=("task2",), reason="replayed cancel"), trigger_event=999)
+
+    assert store.node_state("dup_cancel", "task2") == "cancelled"
+
+

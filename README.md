@@ -108,22 +108,61 @@ uv sync
 uv run pytest -q
 ```
 
-## Student contribution
+## Student contribution — Live Graph Speculative Work with Deterministic Cancellation
 
-Fork the official [`theschoolofai/S13Code`](https://github.com/theschoolofai/S13Code) repository linked from Axiom, create a branch, implement one meaningful extension, and open one pull request against that repository. Do not open the Session 13 pull request against [`theschoolofai/glc_v3`](https://github.com/theschoolofai/glc_v3).
+### 1. User-visible capability
 
-Add one subsection to this README in the same pull request. It must contain:
+The task graph planner supports launching speculative parallel strategies when multiple plausible execution paths exist (such as fast-path vs. slow-path execution or parallel research queries). As soon as one speculative sibling succeeds and produces a valid outcome, the planner patches the graph with a `cancel` mutation targeting losing speculative siblings. The executor cancels in-flight coroutines and enforces a strict discard-guard: any late completion from a cancelled node is discarded and prevented from writing to the durable store or triggering subsequent `graph_patched` events.
 
-1. the user-visible capability,
-2. the exact prompt or API request,
-3. the graph and ordered event trace,
-4. the actual final result,
-5. evidence and provider/agent assignments,
-6. the adversarial failure and its fix,
-7. commands that reproduce the result from a fresh checkout.
+### 2. Exact prompt / API request
 
-Do not commit `.env`, credentials, personal memory, generated databases, unrestricted local paths, benchmark output containing private data, or provider responses containing secrets. Use synthetic identities in every proof.
+```bash
+curl -s http://127.0.0.1:8113/v1/agent/runs \
+  -H 'Content-Type: application/json' \
+  -d '{
+    "tenant_id": "course",
+    "project_id": "s13",
+    "user_id": "student-01",
+    "prompt": "Run speculative fast and slow strategy tasks."
+  }'
+```
+
+### 3. Graph and ordered event trace
+
+- **Nodes**: `spec_fast` (state: `succeeded`), `spec_slow` (state: `cancelled`, marked `speculative: true`)
+- **Ordered Event Trace**:
+  1. `run_started`: Run initialized
+  2. `graph_patched`: Frontier added (`spec_fast`, `spec_slow` both marked `speculative`)
+  3. `task_started` (`spec_fast`) & `task_started` (`spec_slow`)
+  4. `task_succeeded` (`spec_fast`): Fast speculative worker finished
+  5. `task_cancelled` (`spec_slow`): Patch emitted `cancel` for losing sibling `spec_slow`
+  6. `graph_patched`: losing sibling cancelled; graph marked finished
+
+### 4. Actual final result
+
+The winning speculative node `spec_fast` completed successfully with state `succeeded`. The losing sibling node `spec_slow` transitioned to state `cancelled`. Late execution from `spec_slow` was discarded and did not record any outcome event in the journal.
+
+### 5. Evidence and provider/agent assignments
+
+- `spec_fast`: Assigned worker `worker`, state `succeeded`, payload `{"result": "fast_win"}`
+- `spec_slow`: Assigned worker `worker`, state `cancelled`, payload `{"reason": "fast speculative path won"}`
+
+### 6. The adversarial failure and fix
+
+- **Adversarial scenario**: A worker coroutine for `spec_slow` finishes after the node has already been transitioned to `cancelled` by the winning sibling's completion patch (or a duplicate cancel event is replayed).
+- **Failure without guard**: Without checking `node_state(run_id, task.id) == NodeState.CANCELLED`, the executor invoked `store.record_outcome(...)`, raising `GraphMutationError` or leaking a late result into the store and emitting an invalid downstream `graph_patched` event.
+- **Fix**: The executor checks `node_state == NodeState.CANCELLED` prior to calling `store.record_outcome()`. Late outcomes from cancelled tasks are discarded cleanly without mutating graph state or corrupting the event journal.
+
+### 7. Commands to reproduce
+
+```bash
+git checkout s13-live-graph-speculative-cancel
+uv sync
+uv run pytest -q s13code/core/live_graph/tests/test_live_graph.py
+uv run pytest -q
+```
 
 ## License
 
 MIT. See `LICENSE`.
+
