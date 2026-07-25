@@ -73,10 +73,36 @@ class MemoryStore:
             raise PermissionDenied("only gateway may append audit events")
 
     def write(self, record: MemoryRecord, *, audit: bool = True) -> MemoryRecord:
+        # Re-statement of an identical already-current fact is idempotent.
+        if record.kind is MemoryKind.FACT and not record.supersedes_id:
+            existing = self._find_identical_current_fact(record)
+            if existing:
+                return existing
         self._write(record, audit=audit)
         self.db.commit()
         self._ensure_vector_index()
         return record
+
+    def _find_identical_current_fact(self, record: MemoryRecord) -> MemoryRecord | None:
+        s = record.scope
+        row = self.db.execute(
+            "SELECT * FROM records WHERE kind='fact' AND text=? AND status='current' "
+            "AND tenant_id=? AND project_id IS ? AND user_id IS ? AND agent_id IS ? AND run_id IS ?",
+            (record.text, s.tenant_id, s.project_id, s.user_id, s.agent_id, s.run_id),
+        ).fetchone()
+        return self._to_record(row) if row else None
+
+    def expire(self, record_id: str) -> MemoryRecord:
+        """Soft-delete: stamp valid_to=now and status=expired. Record stays for audit."""
+        row = self.db.execute("SELECT * FROM records WHERE id=?", (record_id,)).fetchone()
+        if row is None:
+            raise KeyError(record_id)
+        if row["status"] != "current":
+            raise ValueError(f"only current records may be expired; got status={row['status']}")
+        now = utcnow()
+        self.db.execute("UPDATE records SET valid_to=?, status='expired' WHERE id=?", (now, record_id))
+        self.db.commit()
+        return self.get(record_id)
 
     def _write(self, record: MemoryRecord, *, audit: bool = True) -> MemoryRecord:
         self._assert_write_allowed(record)

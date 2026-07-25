@@ -14,7 +14,7 @@ from datetime import datetime, timedelta
 from pathlib import Path
 from typing import Any
 
-from s13code.core.live_graph import GraphPatch, GraphStore, LiveGraphExecutor, TaskSpec
+from s13code.core.live_graph import GraphPatch, GraphStore, LiveGraphExecutor, NodeState, TaskSpec
 from s13code.core.memory import MemoryKind, MemoryRecord, MemoryScope, MemoryStore, Principal, SourceRef
 from s13code.core.memory.embeddings import OllamaNomicEmbedder
 from s13code.planner import ConstrainedGraphPatchPlanner
@@ -147,6 +147,22 @@ class S13Runtime:
                     return GraphPatch(add=(TaskSpec("recall", "memory_recall", {"query": prompt}),),
                                       connect=(("index_file", "recall"),),
                                       reason="file is indexed; retrieval can now inspect it")
+                if event.node_id == "remember" and event.kind == "task_succeeded" and mode != "birthday_reminder":
+                    result = graph.nodes.get("remember", {}).get("result") or {}
+                    if result.get("approval_required"):
+                        return GraphPatch(
+                            add=(TaskSpec("scope_gate", "scope_approval_gate",
+                                         {"text": result["pending_text"], "target_scope": result["target_scope"]}),),
+                            connect=(("remember", "scope_gate"),),
+                            wait=("scope_gate",),
+                            reason=f"wide-scope write to {result['target_scope']} requires human approval",
+                        )
+                    recall_done = "recall" in graph.nodes and graph.nodes["recall"]["state"] == NodeState.SUCCEEDED
+                    if recall_done:
+                        return self.answer_patch(graph, reason="narrow-scope fact written and recall completed")
+                    return GraphPatch()
+                if event.node_id == "scope_gate" and event.kind == "task_succeeded":
+                    return self.answer_patch(graph, reason="scope-gate decision committed; answer with promoted fact provenance")
                 if mode == "birthday_reminder" and event.node_id == "remember" and event.kind == "task_succeeded":
                     return GraphPatch(add=(TaskSpec("reminder", "create_reminder", {"prompt": prompt}, {"agent": "calendar_writer"}),),
                                       connect=(("remember", "reminder"),), reason="explicit fact is durable; create calendar artifacts")
@@ -178,6 +194,12 @@ class S13Runtime:
                     return GraphPatch(add=tasks, connect=tuple(("search", task.id) for task in tasks),
                                       reason="search outcome discovered concrete pages; fetch them in parallel")
                 if event.node_id == "recall":
+                    remember_pending = (explicit_memory and "remember" in graph.nodes and
+                                        graph.nodes["remember"]["state"] not in (NodeState.SUCCEEDED, NodeState.FAILED, NodeState.CANCELLED))
+                    scope_gate_waiting = ("scope_gate" in graph.nodes and
+                                          graph.nodes["scope_gate"]["state"] == NodeState.WAITING)
+                    if remember_pending or scope_gate_waiting:
+                        return GraphPatch()
                     if mode == "index_file" and "distill" not in graph.nodes:
                         return GraphPatch(add=(TaskSpec("distill", "distiller", {"query": prompt}, {"agent": "paper_distiller"}),),
                                           connect=(("recall", "distill"),),
@@ -242,7 +264,9 @@ class S13Runtime:
                 hits = sorted(hits, key=lambda hit: 0 if hit.kind is MemoryKind.FACT else
                               (1 if hit.kind is not MemoryKind.EPISODE else 2))[:5]
             return {"hits": [{"id": hit.id, "kind": hit.kind.value, "text": hit.text,
-                               "sources": [source.uri for source in hit.sources]} for hit in hits]}
+                               "sources": [source.uri for source in hit.sources],
+                               "scope": {"tenant_id": hit.scope.tenant_id, "user_id": hit.scope.user_id},
+                               "status": hit.status} for hit in hits]}
 
         async def answer(_: TaskSpec) -> dict[str, Any]:
             snapshot = runtime.graph.snapshot(run_id)
@@ -252,6 +276,9 @@ class S13Runtime:
             remembered = snapshot.nodes.get("remember", {}).get("result", {}).get("fact")
             if remembered:
                 evidence = [remembered, *evidence]
+            scope_gate_fact = snapshot.nodes.get("scope_gate", {}).get("result", {}) or {}
+            if scope_gate_fact.get("fact"):
+                evidence = [scope_gate_fact["fact"], *evidence]
             for node_id, node in snapshot.nodes.items():
                 result = node.get("result") or {}
                 if node["skill"] == "fetch_url" and result.get("text"):
@@ -304,7 +331,7 @@ class S13Runtime:
                       "explicitly makes that claim. Clearly label conceptual relationships as your inference. "
                       "If a structured_validator role reports incomparable definitions, years, or missing values, "
                       "honour that warning instead of forcing a ranking. If evidence is insufficient, say so. "
-                      "Cite supplied source URIs.")
+                      "Always end your answer with a line: 'Source: <source_uri>' for each piece of evidence used.")
             release = getattr(runtime.memory.embedder, "release", None)
             if release:
                 release()
@@ -324,12 +351,39 @@ class S13Runtime:
                                  fact_text, re.I)
             if birthday:
                 fact_text = f"Mom's birthday is {birthday.group(1)}."
+            # Wide scope (no user_id): park the graph and wait for human approval.
+            if scope.user_id is None:
+                target = "tenant" if scope.project_id is None else "project"
+                return {"approval_required": True, "pending_text": fact_text, "target_scope": target}
             record = runtime.memory.write(MemoryRecord(
                 MemoryKind.FACT, scope, fact_text, [user_source],
                 Principal("gateway", "gateway"), metadata={"run_id": run_id, "promotion": "explicit_user_request"},
             ))
             return {"fact": {"id": record.id, "kind": record.kind.value, "text": record.text,
-                              "sources": [source.uri for source in record.sources]}}
+                              "sources": [source.uri for source in record.sources],
+                              "scope": {"tenant_id": scope.tenant_id, "user_id": scope.user_id}}}
+
+        async def scope_approval_gate(task: TaskSpec) -> dict[str, Any]:
+            """Runs after human approves or denies a wide-scope fact write."""
+            decision = runtime.graph.context(run_id).get("scope_approval", {})
+            approved = decision.get("approved", False)
+            approved_by = decision.get("approved_by", "unknown")
+            fact_text = task.input["text"]
+            target_scope = task.input["target_scope"]
+            write_scope = scope if approved else MemoryScope(
+                scope.tenant_id, scope.project_id, scope.user_id or "demoted", scope.agent_id, scope.run_id
+            )
+            record = runtime.memory.write(MemoryRecord(
+                MemoryKind.FACT, write_scope, fact_text, [user_source],
+                Principal("gateway", "gateway"),
+                metadata={"run_id": run_id, "promotion": "scope_gate_approved" if approved else "scope_gate_denied",
+                          "approved_by": approved_by, "requested_scope": target_scope},
+            ))
+            return {"fact": {"id": record.id, "kind": record.kind.value, "text": record.text,
+                              "sources": [source.uri for source in record.sources],
+                              "scope": {"tenant_id": write_scope.tenant_id, "user_id": write_scope.user_id}},
+                    "approved": approved, "approved_by": approved_by,
+                    "written_scope": target_scope if approved else "user_id"}
 
         async def run_search(task: TaskSpec) -> dict[str, Any]:
             return await web_search(task.input["query"], max_results=int(task.input.get("max_results", 3)))
@@ -408,6 +462,7 @@ class S13Runtime:
         role_workers = {role: run_role for role in ("distiller", "summariser", "formatter", "coder_validator")}
         report = await LiveGraphExecutor(self.graph, planner, {
             "memory_recall": recall, "remember_explicit_fact": remember_explicit,
+            "scope_approval_gate": scope_approval_gate,
             "web_search": run_search, "fetch_url": run_fetch, "index_file": run_index,
             "list_directory": list_directory, "read_file": run_read_file, "create_reminder": create_reminder,
             "answer_with_evidence": answer, "researcher": run_researcher, "retriever": run_retriever, **role_workers,
