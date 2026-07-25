@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import hashlib
 import hmac
+import inspect
 import json
 import sqlite3
 import uuid
@@ -31,7 +32,12 @@ class TaskState(StrEnum):
 
 TERMINAL = {TaskState.COMPLETED, TaskState.FAILED, TaskState.CANCELED}
 PushCallback = Callable[[dict[str, Any]], Awaitable[None]]
-TaskHandler = Callable[[str], Awaitable[str]]
+TaskHandler = Callable[..., Awaitable[str]]
+
+
+def caller_identity(credential: str) -> str:
+    """Stable caller id from an authenticated credential; the raw token never leaves auth."""
+    return "caller-" + hashlib.sha256(credential.encode()).hexdigest()[:12]
 
 
 @dataclass
@@ -44,6 +50,7 @@ class Task:
     artifacts: list[dict[str, Any]] = field(default_factory=list)
     callback_url: str | None = None
     callback_token: str | None = None
+    principal: str | None = None
     updated_at: str = field(default_factory=lambda: datetime.now(UTC).isoformat())
 
     def wire(self) -> dict[str, Any]:
@@ -105,6 +112,7 @@ class A2ADemoServer:
                  push_attempts: int = 4, push_backoff: float = .05) -> None:
         validate_agent_card(card)
         self.card, self.push_callback, self.task_handler = card, push_callback, task_handler
+        self._handler_wants_principal = task_handler is not None and len(inspect.signature(task_handler).parameters) >= 2
         self.store = DurableTaskStore(task_db)
         self.tasks = self.store.load_all()
         self.bearer_tokens, self.api_keys = bearer_tokens or set(), api_keys or set()
@@ -128,6 +136,7 @@ class A2ADemoServer:
                 self._jobs[task.id] = asyncio.create_task(self._complete_later(task, 0))
 
     async def rpc(self, request: Request):
+        principal = None
         if self.bearer_tokens or self.api_keys:
             bearer = request.headers.get("authorization", "")
             bearer = bearer[7:] if bearer.lower().startswith("bearer ") else ""
@@ -135,14 +144,15 @@ class A2ADemoServer:
             if not ((bearer and bearer in self.bearer_tokens) or (api_key and api_key in self.api_keys)):
                 return JSONResponse(self._error(None, -32003, "A2A transport authentication required"), status_code=401,
                                     headers={"WWW-Authenticate": "Bearer"})
+            principal = caller_identity(bearer if bearer in self.bearer_tokens else api_key)
         body = await request.json()
         method, request_id = body.get("method"), body.get("id")
         params = body.get("params", {})
         try:
             if method == "message/send":
-                return JSONResponse(self._response(request_id, await self.send(params)))
+                return JSONResponse(self._response(request_id, await self.send(params, principal=principal)))
             if method == "message/stream":
-                return StreamingResponse(self.stream(request_id, params), media_type="text/event-stream")
+                return StreamingResponse(self.stream(request_id, params, principal=principal), media_type="text/event-stream")
             if method == "tasks/get":
                 return JSONResponse(self._response(request_id, self.get(str(params.get("id")))))
             if method == "tasks/cancel":
@@ -161,8 +171,8 @@ class A2ADemoServer:
     def _error(request_id: Any, code: int, message: str) -> dict[str, Any]:
         return {"jsonrpc": "2.0", "id": request_id, "error": {"code": code, "message": message}}
 
-    async def send(self, params: dict[str, Any]) -> dict[str, Any]:
-        task = self._new_task(params)
+    async def send(self, params: dict[str, Any], *, principal: str | None = None) -> dict[str, Any]:
+        task = self._new_task(params, principal=principal)
         if "async" in task.text.lower() or "slow" in task.text.lower():
             task.state = TaskState.WORKING
             task.updated_at = datetime.now(UTC).isoformat()
@@ -173,13 +183,13 @@ class A2ADemoServer:
         await self._complete(task)
         return task.wire()
 
-    async def stream(self, request_id: Any, params: dict[str, Any]):
-        async for update in self.stream_updates(params):
+    async def stream(self, request_id: Any, params: dict[str, Any], *, principal: str | None = None):
+        async for update in self.stream_updates(params, principal=principal):
             yield self._sse(self._response(request_id, update))
 
-    async def stream_updates(self, params: dict[str, Any]):
+    async def stream_updates(self, params: dict[str, Any], *, principal: str | None = None):
         """Yield transport-neutral task snapshots for SSE and gRPC bindings."""
-        task = self._new_task(params)
+        task = self._new_task(params, principal=principal)
         task.state = TaskState.WORKING
         task.updated_at = datetime.now(UTC).isoformat()
         self.store.save(task)
@@ -193,11 +203,12 @@ class A2ADemoServer:
     def _sse(response: dict[str, Any]) -> str:
         return f"data: {json.dumps(response, separators=(',', ':'))}\n\n"
 
-    def _new_task(self, params: dict[str, Any]) -> Task:
+    def _new_task(self, params: dict[str, Any], *, principal: str | None = None) -> Task:
         message = params.get("message", {})
         parts = message.get("parts", [])
         text = " ".join(str(part.get("text", "")) for part in parts if part.get("kind") == "text")
-        task = Task(id=str(uuid.uuid4()), context_id=str(message.get("contextId") or uuid.uuid4()), text=text)
+        task = Task(id=str(uuid.uuid4()), context_id=str(message.get("contextId") or uuid.uuid4()), text=text,
+                    principal=principal)
         config = params.get("configuration", {})
         push = config.get("pushNotificationConfig", {})
         task.callback_url = push.get("url")
@@ -235,7 +246,12 @@ class A2ADemoServer:
 
     async def _complete(self, task: Task) -> None:
         try:
-            result = await self.task_handler(task.text) if self.task_handler else f"done: {task.text}"
+            if not self.task_handler:
+                result = f"done: {task.text}"
+            elif self._handler_wants_principal:
+                result = await self.task_handler(task.text, task.principal)
+            else:
+                result = await self.task_handler(task.text)
             task.state, task.updated_at = TaskState.COMPLETED, datetime.now(UTC).isoformat()
             task.artifacts = [{"artifactId": f"result-{task.id}", "parts": [{"kind": "text", "text": result}]}]
         except Exception as error:

@@ -66,9 +66,9 @@ async def lifespan(app: FastAPI):
     if key_file := os.getenv("S13_A2A_PRIVATE_KEY_FILE"):
         card = sign_card(card, Path(key_file).read_bytes(), kid=os.getenv("S13_A2A_SIGNING_KID", "s13-local"))
 
-    async def handle_a2a_task(text: str) -> str:
+    async def handle_a2a_task(text: str, principal: str | None = None) -> str:
         result = await app.state.s13_runtime.run(
-            prompt=text, scope=MemoryScope("a2a", "inbound", "remote-agent", "s13code"),
+            prompt=text, scope=MemoryScope("a2a", "inbound", principal or "remote-agent", "s13code"),
             llm=lambda prompt, system: app.state.gateway.complete(prompt, system),
             source_uri="a2a://inbound/task", source_author="remote-agent",
         )

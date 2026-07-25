@@ -14,7 +14,7 @@ from google.protobuf.timestamp_pb2 import Timestamp
 from a2a.types import a2a_pb2 as p
 from a2a.types import a2a_pb2_grpc as pb_grpc
 
-from .server import A2ADemoServer, TaskState
+from .server import A2ADemoServer, TaskState, caller_identity
 from s13code.core.live_graph import GraphPatch, NodeState
 
 
@@ -50,23 +50,25 @@ class OfficialA2AServicer(pb_grpc.A2AServiceServicer):
                  api_keys: set[str] | None = None) -> None:
         self.core,self.pushes=core,pushes
         self.bearer_tokens,self.api_keys=bearer_tokens or set(),api_keys or set()
-    async def _auth(self, context) -> None:
-        if not (self.bearer_tokens or self.api_keys): return
+    async def _auth(self, context) -> str | None:
+        if not (self.bearer_tokens or self.api_keys): return None
         metadata={item.key.lower():item.value for item in context.invocation_metadata()}
         authorization=metadata.get("authorization","")
         bearer=authorization[7:] if authorization.lower().startswith("bearer ") else ""
-        if not ((bearer and bearer in self.bearer_tokens) or metadata.get("x-api-key") in self.api_keys):
+        api_key=metadata.get("x-api-key","")
+        if not ((bearer and bearer in self.bearer_tokens) or (api_key and api_key in self.api_keys)):
             await context.abort(grpc.StatusCode.UNAUTHENTICATED,"A2A transport authentication required")
+        return caller_identity(bearer if bearer in self.bearer_tokens else api_key)
     @staticmethod
     def _params(request: p.SendMessageRequest) -> dict:
         return {"message":{"messageId":request.message.message_id,"contextId":request.message.context_id,
                 "parts":[{"kind":"text","text":x.text} for x in request.message.parts if x.HasField("text")]}}
     async def SendMessage(self, request, context):
-        await self._auth(context)
-        result=await self.core.send(self._params(request)); return p.SendMessageResponse(task=_task(self.core.tasks[result["id"]]))
+        principal=await self._auth(context)
+        result=await self.core.send(self._params(request), principal=principal); return p.SendMessageResponse(task=_task(self.core.tasks[result["id"]]))
     async def SendStreamingMessage(self, request, context) -> AsyncIterator[p.StreamResponse]:
-        await self._auth(context)
-        async for update in self.core.stream_updates(self._params(request)): yield p.StreamResponse(task=_task(self.core.tasks[update["id"]]))
+        principal=await self._auth(context)
+        async for update in self.core.stream_updates(self._params(request), principal=principal): yield p.StreamResponse(task=_task(self.core.tasks[update["id"]]))
     async def GetTask(self, request, context):
         await self._auth(context)
         try: return _task(self.core.tasks[request.id])
