@@ -19,7 +19,9 @@ ROOT = Path(__file__).resolve().parents[1]
 load_dotenv(ROOT / ".env")
 
 from s13code import a2a_routes, routes  # noqa: E402
+from s13code.core.a2a_adapter.durable_push_store import DurablePushStore  # noqa: E402
 from s13code.core.a2a_adapter.official import OfficialA2AServer  # noqa: E402
+from s13code.core.a2a_adapter.push_receiver import PushReceiver  # noqa: E402
 from s13code.core.a2a_adapter.server import A2ADemoServer  # noqa: E402
 from s13code.core.a2a_adapter.trust import sign_card  # noqa: E402
 from s13code.core.memory import MemoryScope  # noqa: E402
@@ -79,6 +81,12 @@ async def lifespan(app: FastAPI):
     data_dir = app.state.s13_runtime.root
     push_http = httpx.AsyncClient(timeout=10)
     app.state.s13_a2a_push_http = push_http
+    app.state.s13_a2a_push_store = DurablePushStore(data_dir / "a2a_push.sqlite")
+    app.state.s13_a2a_push_receiver = PushReceiver(
+        app.state.s13_a2a_push_store,
+        app.state.s13_runtime.graph,
+        signing_secret=os.getenv("S13_A2A_PUSH_SIGNING_SECRET"),
+    )
     app.state.s13_a2a = A2ADemoServer(
         card, task_handler=handle_a2a_task, task_db=data_dir / "a2a.sqlite",
         bearer_tokens=bearers, api_keys=api_keys,
@@ -99,6 +107,7 @@ async def lifespan(app: FastAPI):
         await app.state.s13_a2a_grpc.stop()
     await app.state.s13_a2a.close()
     await push_http.aclose()
+    app.state.s13_a2a_push_store.close()
     app.state.s13_runtime.close()
     await app.state.gateway.close()
 

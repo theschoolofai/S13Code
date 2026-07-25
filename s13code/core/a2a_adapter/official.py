@@ -14,6 +14,9 @@ from google.protobuf.timestamp_pb2 import Timestamp
 from a2a.types import a2a_pb2 as p
 from a2a.types import a2a_pb2_grpc as pb_grpc
 
+import uuid
+
+from .durable_push_store import DurablePushStore
 from .server import A2ADemoServer, TaskState
 from s13code.core.live_graph import GraphPatch, NodeState
 
@@ -59,8 +62,12 @@ class OfficialA2AServicer(pb_grpc.A2AServiceServicer):
             await context.abort(grpc.StatusCode.UNAUTHENTICATED,"A2A transport authentication required")
     @staticmethod
     def _params(request: p.SendMessageRequest) -> dict:
-        return {"message":{"messageId":request.message.message_id,"contextId":request.message.context_id,
-                "parts":[{"kind":"text","text":x.text} for x in request.message.parts if x.HasField("text")]}}
+        params = {"message": {"messageId": request.message.message_id, "contextId": request.message.context_id,
+                              "parts": [{"kind": "text", "text": x.text} for x in request.message.parts if x.HasField("text")]}}
+        if request.HasField("configuration") and request.configuration.HasField("task_push_notification_config"):
+            push = request.configuration.task_push_notification_config
+            params["configuration"] = {"pushNotificationConfig": {"url": push.url, "token": push.token}}
+        return params
     async def SendMessage(self, request, context):
         await self._auth(context)
         result=await self.core.send(self._params(request)); return p.SendMessageResponse(task=_task(self.core.tasks[result["id"]]))
@@ -80,8 +87,11 @@ class OfficialA2AServicer(pb_grpc.A2AServiceServicer):
         task=self.core.tasks.get(request.id)
         if not task: await context.abort(grpc.StatusCode.NOT_FOUND,"task not found")
         yield p.StreamResponse(task=_task(task))
-        while task.state not in {TaskState.COMPLETED,TaskState.FAILED,TaskState.CANCELED}:
-            await asyncio.sleep(.02); yield p.StreamResponse(task=_task(task))
+        while task.state not in {TaskState.COMPLETED, TaskState.FAILED, TaskState.CANCELED}:
+            await asyncio.sleep(.02)
+            task = self.core.tasks.get(request.id, task)
+            yield p.StreamResponse(task=_task(task))
+        yield p.StreamResponse(task=_task(task))
     async def CreateTaskPushNotificationConfig(self, request, context): await self._auth(context); return self.pushes.put(request)
     async def GetTaskPushNotificationConfig(self, request, context):
         await self._auth(context)
@@ -110,31 +120,78 @@ class GraphA2ARemote:
 
 
 class A2AGraphBridge:
-    """Durable graph seam: remote subscriptions resume deliberately waiting nodes."""
-    def __init__(self, remote: GraphA2ARemote) -> None:
-        self.remote, self.remote_ids, self.results = remote, {}, {}
+    """Durable graph seam: push callbacks and subscriptions resume waiting nodes."""
+
+    def __init__(
+        self,
+        remote: GraphA2ARemote,
+        *,
+        push_store: DurablePushStore | None = None,
+        push_url: str | None = None,
+    ) -> None:
+        self.remote = remote
+        self.push_store = push_store
+        self.push_url = push_url
+        self.remote_ids: dict[tuple[str, str], str] = {}
+        self.results: dict[tuple[str, str], p.Task] = {}
+
+    def _attach_push_config(self, request: p.SendMessageRequest, callback_token: str) -> None:
+        if not self.push_url:
+            return
+        push = request.configuration.task_push_notification_config
+        push.url = self.push_url
+        push.token = callback_token
+
+    @staticmethod
+    def _wire_task(final: p.Task) -> tuple[str, list[dict]]:
+        artifacts = []
+        for artifact in final.artifacts:
+            parts = [{"kind": "text", "text": part.text} for part in artifact.parts if part.text]
+            artifacts.append({"artifactId": artifact.artifact_id, "parts": parts})
+        state_name = p.TaskState.Name(final.status.state).removeprefix("TASK_STATE_").lower()
+        return state_name, artifacts
 
     async def dispatch_waiting(self, store, run_id: str, node_id: str, request: p.SendMessageRequest) -> p.Task:
         if store.node_state(run_id, node_id) != NodeState.WAITING:
             raise ValueError(f"graph node {node_id} must be waiting before A2A dispatch")
+        callback_token = str(uuid.uuid4())
+        self._attach_push_config(request, callback_token)
         started = await self.remote.start(request)
         self.remote_ids[(run_id, node_id)] = started.id
+        if self.push_store is not None:
+            self.push_store.register_remote_task(started.id, run_id=run_id, node_id=node_id, callback_token=callback_token)
         final = await self.remote.wait(started.id)
         self.results[(run_id, node_id)] = final
-        event = store.record_external_event(run_id, "a2a_task_completed", node_id,
-                                            {"remote_task_id": final.id, "state": final.status.state})
+        state_name, artifacts = self._wire_task(final)
+        if self.push_store is not None:
+            self.push_store.save_snapshot(started.id, state=state_name, artifacts=artifacts)
         if store.node_state(run_id, node_id) == NodeState.WAITING:
+            event = store.record_external_event(run_id, "a2a_task_completed", node_id,
+                                                {"remote_task_id": final.id, "state": final.status.state})
             store.apply_patch(run_id, GraphPatch(resume=(node_id,), reason="official A2A subscription completed"),
                               trigger_event=event.sequence)
         return final
 
     async def result_skill(self, task) -> dict:
-        final = self.results[(task.input["run_id"], task.id)]
+        run_id, node_id = task.input["run_id"], task.id
+        remote_id = self.remote_ids.get((run_id, node_id))
+        if self.push_store is not None:
+            binding = self.push_store.binding_for_node(run_id, node_id) if remote_id is None else self.push_store.binding(remote_id)
+            if binding is not None and not binding.cancelled:
+                snapshot = self.push_store.snapshot(binding.remote_task_id)
+                if snapshot is not None:
+                    artifact_ids = [item.get("artifactId", "") for item in snapshot["artifacts"]]
+                    text_parts = [part.get("text", "") for item in snapshot["artifacts"] for part in item.get("parts", [])]
+                    return {"remote_task_id": binding.remote_task_id, "state": snapshot["state"],
+                            "artifacts": artifact_ids, "artifact_text": "\n".join(text_parts).strip()}
+        final = self.results[(run_id, node_id)]
         return {"remote_task_id": final.id, "state": final.status.state,
                 "artifacts": [artifact.artifact_id for artifact in final.artifacts]}
 
     async def cancel_node(self, store, run_id: str, node_id: str) -> p.Task:
         remote_id = self.remote_ids[(run_id, node_id)]
+        if self.push_store is not None:
+            self.push_store.mark_cancelled(remote_id)
         final = await self.remote.cancel(remote_id)
         store.record_external_event(run_id, "a2a_task_cancelled", node_id,
                                     {"remote_task_id": remote_id, "state": final.status.state})
