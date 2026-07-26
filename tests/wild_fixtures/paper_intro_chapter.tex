@@ -1,0 +1,19 @@
+% Synthetic arXiv-shape *chapter file* — the kind of .tex an author
+% \input{}s from their paper's main.tex.  Chapter files carry NO
+% \documentclass, NO \begin{document}, and often only one \section.
+% The extractor's sniffer must still recognise this as LaTeX via
+% \cite / \ref / \begin{...} macro density.  All content synthetic.
+
+\section{Introduction}
+
+Recurrent neural networks have been the state of the art for sequence
+modelling for many years \cite{fake_lstm_1997, fake_gru_2014}, but their
+sequential dependence on hidden state limits parallelism during training.
+Prior work has explored replacing recurrence with attention \cite{fake_attn_2015};
+we build on that direction \ref{sec:model} and study a fully attention-based
+architecture.
+
+The rest of the paper is organised as follows. Section \ref{sec:model}
+describes the architecture in detail. Section \ref{sec:results} evaluates
+it on a synthetic benchmark. Section \ref{sec:discussion} discusses
+implications for future work.

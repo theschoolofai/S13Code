@@ -1,0 +1,40 @@
+{
+  "name": "S13 live-agent runtime",
+  "description": "Outcome-driven graph, scoped memory, semantic indexing and A2A delegation",
+  "version": "0.1.0",
+  "supportedInterfaces": [
+    {
+      "url": "http://127.0.0.1:8113/a2a",
+      "protocolBinding": "JSONRPC",
+      "protocolVersion": "1.0"
+    },
+    {
+      "url": "dns:///127.0.0.1:8114",
+      "protocolBinding": "GRPC",
+      "protocolVersion": "1.0"
+    }
+  ],
+  "capabilities": {
+    "streaming": true,
+    "pushNotifications": true
+  },
+  "defaultInputModes": [
+    "text/plain"
+  ],
+  "defaultOutputModes": [
+    "text/plain",
+    "application/json"
+  ],
+  "skills": [
+    {
+      "id": "grounded-answer",
+      "name": "Grounded answer",
+      "description": "Runs a live graph over explicitly scoped evidence.",
+      "tags": [
+        "live-graph",
+        "memory",
+        "semantic-chunking"
+      ]
+    }
+  ]
+}

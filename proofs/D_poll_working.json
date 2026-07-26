@@ -1,0 +1,13 @@
+{
+  "jsonrpc": "2.0",
+  "id": "call-2",
+  "result": {
+    "kind": "task",
+    "id": "aaaa2de7-3195-4ada-9d56-a1dc803d8f9b",
+    "contextId": "2f0e799e-852b-41a3-a7e1-0dd6bab576c6",
+    "status": {
+      "state": "working",
+      "timestamp": "2026-07-25T15:02:33.322969+00:00"
+    }
+  }
+}

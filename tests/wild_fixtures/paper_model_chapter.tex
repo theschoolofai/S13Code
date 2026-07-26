@@ -1,0 +1,39 @@
+% Synthetic model-architecture chapter.  Exercises the align* starred-form
+% math environment (which an earlier version of the extractor silently
+% missed because ``*'' is a regex metachar and the pattern was not escaped).
+% Also exercises \begin{itemize}, \textbf{}, \emph{}, and inline math ``$x$''.
+% All content synthetic.
+
+\section{Model}
+\label{sec:model}
+
+The encoder is a stack of \textbf{identical layers}. Each layer has two
+sub-layers: a \emph{self-attention} sub-layer and a position-wise
+feed-forward sub-layer. Residual connections around each sub-layer are
+followed by layer normalisation.
+
+\subsection{Scaled Dot-Product Attention}
+
+Given a set of queries $Q$, keys $K$, and values $V$, the attention
+operation computes:
+
+\begin{align*}
+    \mathrm{Attention}(Q, K, V) = \mathrm{softmax}\!\left(\frac{QK^\top}{\sqrt{d_k}}\right) V \\
+    \text{where } d_k \text{ is the key dimension.}
+\end{align*}
+
+The scale factor $1/\sqrt{d_k}$ counteracts the tendency of large
+magnitude dot products to push the softmax into regions with very
+small gradients.
+
+\subsection{Multi-Head Attention}
+
+The multi-head variant runs $h$ attention operations in parallel and
+concatenates them. Its purpose is to let the model attend to different
+representation subspaces at different positions.
+
+\begin{itemize}
+    \item Each head has its own linear projection of $Q$, $K$, $V$.
+    \item The outputs of every head are concatenated and projected.
+    \item Empirically $h = 8$ is a common choice.
+\end{itemize}

@@ -1,0 +1,59 @@
+% Synthetic LaTeX fixture describing direct preference optimisation.
+\documentclass{article}
+\usepackage{amsmath}
+
+\title{Direct Preference Optimisation Without a Reward Model}
+\author{Synthetic Author Four}
+
+\begin{document}
+\maketitle
+
+\begin{abstract}
+Reinforcement learning from human feedback typically fits a reward
+model to preference pairs and then optimises a policy against it. We
+show that the reward-model step can be eliminated: a closed-form
+substitution converts the preference-modelling objective into a policy
+loss over the preferred and dispreferred completions directly.
+\end{abstract}
+
+\section{Motivation}
+Two-step RLHF training is fiddly and expensive. The reward model
+introduces its own optimisation dynamics, and the policy step is a
+proximal-policy or similar algorithm that adds significant engineering
+weight. If the reward model is only ever used as a scalar signal that
+one completion is preferred over another, that intermediate object may
+be avoidable.
+
+\section{Derivation}
+Under the standard Bradley-Terry preference model the probability that
+completion $y_1$ is preferred to $y_2$ given prompt $x$ is a logistic
+function of the reward difference. Substituting the closed-form solution
+for the reward that maximises the preference likelihood gives a loss
+expressible entirely in terms of the policy's own log-probabilities
+compared to a fixed reference policy.
+
+\subsection{Loss}
+The resulting DPO loss up-weights the log-probability of the preferred
+completion and down-weights that of the dispreferred completion, all
+scaled by a temperature parameter that controls how far the policy is
+allowed to drift from the reference.
+
+\section{Practical Notes}
+Training is stable across a wide temperature range. The reference
+policy is typically the supervised fine-tuned model itself. Small
+learning rates and short schedules are sufficient; longer schedules
+begin to overfit the preference set.
+
+\section{Comparison}
+Against a matched RLHF baseline that fits a reward model and then runs
+PPO, DPO achieves comparable win-rates against the reference while
+being simpler to implement and much cheaper to train. It removes an
+entire optimisation stage without measurable loss of quality on the
+synthetic evaluation.
+
+\section{Conclusion}
+Preference data can be used to shape a policy directly. Removing the
+reward model shortens the training pipeline and reduces the number of
+tunable components without sacrificing preference alignment.
+
+\end{document}
