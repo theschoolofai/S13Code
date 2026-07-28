@@ -1,0 +1,307 @@
+{
+    "run_id": "run-d79e62e489cf",
+    "status": "failed",
+    "answer": "",
+    "provider": null,
+    "model": null,
+    "graph": {
+        "finished": true,
+        "nodes": {
+            "answer": {
+                "id": "answer",
+                "skill": "answer_with_evidence",
+                "input": {
+                    "query": "REMEMBER: My project deadline is August 15, 2026."
+                },
+                "metadata": {},
+                "state": "failed",
+                "result": {
+                    "error": "RuntimeError: GLC /v1/chat returned 400: {\"detail\":\"unknown provider 'ollama'. Try one of: [] or shortcuts ['g', 'gem', 'gemini', 'n', 'nv', 'nvidia', 'o', 'oll', 'ollama', 'gr', 'groq', 'c', 'cer', 'cerebras', 'or', 'opr', 'openrouter', 'gh', 'ghb', 'github']\"}"
+                }
+            },
+            "recall": {
+                "id": "recall",
+                "skill": "memory_recall",
+                "input": {
+                    "query": "REMEMBER: My project deadline is August 15, 2026."
+                },
+                "metadata": {},
+                "state": "succeeded",
+                "result": {
+                    "hits": [
+                        {
+                            "id": "mem_15d0b40d08b7412d852c57cde5db5886",
+                            "kind": "fact",
+                            "text": "REMEMBER: My project deadline is August 15, 2026.",
+                            "sources": [
+                                "api://agent/runs"
+                            ]
+                        },
+                        {
+                            "id": "mem_d4d587cad45d4ec68315d17aa9278f35",
+                            "kind": "episode",
+                            "text": "REMEMBER: My project deadline is August 15, 2026.",
+                            "sources": [
+                                "api://agent/runs"
+                            ]
+                        },
+                        {
+                            "id": "mem_fe94b19a793c48c7ac20fc9ce252a348",
+                            "kind": "episode",
+                            "text": "What is my project deadline?",
+                            "sources": [
+                                "api://agent/runs"
+                            ]
+                        },
+                        {
+                            "id": "mem_fac6ac6cce7b4931a9702bccf4fa38f9",
+                            "kind": "episode",
+                            "text": "Multi-agent task: Research AI safety and capabilities. Wait for all agents to complete.",
+                            "sources": [
+                                "api://agent/runs"
+                            ]
+                        },
+                        {
+                            "id": "mem_7d9db5bcff4c47afba7618079fe8224e",
+                            "kind": "episode",
+                            "text": "What are the latest developments in AI agent safety?",
+                            "sources": [
+                                "api://agent/runs"
+                            ]
+                        }
+                    ]
+                }
+            },
+            "remember": {
+                "id": "remember",
+                "skill": "remember_explicit_fact",
+                "input": {
+                    "text": "REMEMBER: My project deadline is August 15, 2026."
+                },
+                "metadata": {},
+                "state": "succeeded",
+                "result": {
+                    "fact": {
+                        "id": "mem_32fd58299ec944739e1b9c63deab4c4e",
+                        "kind": "fact",
+                        "text": "REMEMBER: My project deadline is August 15, 2026.",
+                        "sources": [
+                            "api://agent/runs"
+                        ]
+                    }
+                }
+            }
+        },
+        "edges": [
+            [
+                "recall",
+                "answer"
+            ]
+        ]
+    },
+    "trace": {
+        "planner": {
+            "mode": "deterministic"
+        },
+        "agents": {
+            "answer": {
+                "agent": "answer_with_evidence",
+                "skill": "answer_with_evidence",
+                "state": "failed",
+                "provider": null,
+                "model": null
+            },
+            "recall": {
+                "agent": "memory_recall",
+                "skill": "memory_recall",
+                "state": "succeeded",
+                "provider": null,
+                "model": null
+            },
+            "remember": {
+                "agent": "remember_explicit_fact",
+                "skill": "remember_explicit_fact",
+                "state": "succeeded",
+                "provider": null,
+                "model": null
+            }
+        }
+    },
+    "events": [
+        {
+            "sequence": 75,
+            "kind": "run_started",
+            "node_id": null,
+            "payload": {}
+        },
+        {
+            "sequence": 76,
+            "kind": "graph_patched",
+            "node_id": null,
+            "payload": {
+                "trigger_event": 75,
+                "reason": "first frontier selected for memory",
+                "add": [
+                    "recall",
+                    "remember"
+                ],
+                "connect": [],
+                "cancel": [],
+                "wait": [],
+                "resume": [],
+                "finish": false
+            }
+        },
+        {
+            "sequence": 77,
+            "kind": "task_started",
+            "node_id": "recall",
+            "payload": {
+                "skill": "memory_recall",
+                "agent": "memory_recall"
+            }
+        },
+        {
+            "sequence": 78,
+            "kind": "task_started",
+            "node_id": "remember",
+            "payload": {
+                "skill": "remember_explicit_fact",
+                "agent": "remember_explicit_fact"
+            }
+        },
+        {
+            "sequence": 79,
+            "kind": "task_succeeded",
+            "node_id": "recall",
+            "payload": {
+                "hits": [
+                    {
+                        "id": "mem_15d0b40d08b7412d852c57cde5db5886",
+                        "kind": "fact",
+                        "text": "REMEMBER: My project deadline is August 15, 2026.",
+                        "sources": [
+                            "api://agent/runs"
+                        ]
+                    },
+                    {
+                        "id": "mem_d4d587cad45d4ec68315d17aa9278f35",
+                        "kind": "episode",
+                        "text": "REMEMBER: My project deadline is August 15, 2026.",
+                        "sources": [
+                            "api://agent/runs"
+                        ]
+                    },
+                    {
+                        "id": "mem_fe94b19a793c48c7ac20fc9ce252a348",
+                        "kind": "episode",
+                        "text": "What is my project deadline?",
+                        "sources": [
+                            "api://agent/runs"
+                        ]
+                    },
+                    {
+                        "id": "mem_fac6ac6cce7b4931a9702bccf4fa38f9",
+                        "kind": "episode",
+                        "text": "Multi-agent task: Research AI safety and capabilities. Wait for all agents to complete.",
+                        "sources": [
+                            "api://agent/runs"
+                        ]
+                    },
+                    {
+                        "id": "mem_7d9db5bcff4c47afba7618079fe8224e",
+                        "kind": "episode",
+                        "text": "What are the latest developments in AI agent safety?",
+                        "sources": [
+                            "api://agent/runs"
+                        ]
+                    }
+                ]
+            }
+        },
+        {
+            "sequence": 80,
+            "kind": "graph_patched",
+            "node_id": null,
+            "payload": {
+                "trigger_event": 79,
+                "reason": "authorized retrieval completed",
+                "add": [
+                    "answer"
+                ],
+                "connect": [
+                    [
+                        "recall",
+                        "answer"
+                    ]
+                ],
+                "cancel": [],
+                "wait": [],
+                "resume": [],
+                "finish": false
+            }
+        },
+        {
+            "sequence": 81,
+            "kind": "task_succeeded",
+            "node_id": "remember",
+            "payload": {
+                "fact": {
+                    "id": "mem_32fd58299ec944739e1b9c63deab4c4e",
+                    "kind": "fact",
+                    "text": "REMEMBER: My project deadline is August 15, 2026.",
+                    "sources": [
+                        "api://agent/runs"
+                    ]
+                }
+            }
+        },
+        {
+            "sequence": 82,
+            "kind": "graph_patched",
+            "node_id": null,
+            "payload": {
+                "trigger_event": 81,
+                "reason": "",
+                "add": [],
+                "connect": [],
+                "cancel": [],
+                "wait": [],
+                "resume": [],
+                "finish": false
+            }
+        },
+        {
+            "sequence": 83,
+            "kind": "task_started",
+            "node_id": "answer",
+            "payload": {
+                "skill": "answer_with_evidence",
+                "agent": "answer_with_evidence"
+            }
+        },
+        {
+            "sequence": 84,
+            "kind": "task_failed",
+            "node_id": "answer",
+            "payload": {
+                "error": "RuntimeError: GLC /v1/chat returned 400: {\"detail\":\"unknown provider 'ollama'. Try one of: [] or shortcuts ['g', 'gem', 'gemini', 'n', 'nv', 'nvidia', 'o', 'oll', 'ollama', 'gr', 'groq', 'c', 'cer', 'cerebras', 'or', 'opr', 'openrouter', 'gh', 'ghb', 'github']\"}"
+            }
+        },
+        {
+            "sequence": 85,
+            "kind": "graph_patched",
+            "node_id": null,
+            "payload": {
+                "trigger_event": 84,
+                "reason": "answer worker failed; failure retained in journal",
+                "add": [],
+                "connect": [],
+                "cancel": [],
+                "wait": [],
+                "resume": [],
+                "finish": true
+            }
+        }
+    ]
+}

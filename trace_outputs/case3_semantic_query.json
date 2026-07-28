@@ -1,0 +1,241 @@
+{
+    "run_id": "run-19de624c82fb",
+    "status": "failed",
+    "answer": "",
+    "provider": null,
+    "model": null,
+    "graph": {
+        "finished": true,
+        "nodes": {
+            "answer": {
+                "id": "answer",
+                "skill": "answer_with_evidence",
+                "input": {
+                    "query": "What are key concepts about AI alignment?"
+                },
+                "metadata": {},
+                "state": "failed",
+                "result": {
+                    "error": "RuntimeError: GLC /v1/chat returned 400: {\"detail\":\"unknown provider 'ollama'. Try one of: [] or shortcuts ['g', 'gem', 'gemini', 'n', 'nv', 'nvidia', 'o', 'oll', 'ollama', 'gr', 'groq', 'c', 'cer', 'cerebras', 'or', 'opr', 'openrouter', 'gh', 'ghb', 'github']\"}"
+                }
+            },
+            "recall": {
+                "id": "recall",
+                "skill": "memory_recall",
+                "input": {
+                    "query": "What are key concepts about AI alignment?"
+                },
+                "metadata": {},
+                "state": "succeeded",
+                "result": {
+                    "hits": [
+                        {
+                            "id": "mem_1bc4e9a2bd814889ba1b68348718cd04",
+                            "kind": "document_chunk",
+                            "text": "#  Title:ReAct: Synergizing Reasoning and Acting in Language Models\nAuthors:[Shunyu Yao](https://arxiv.org/search/cs?searchtype=author&query=Yao,+S), [Jeffrey Zhao](https://arxiv.org/search/cs?searchtype=author&query=Zhao,+J), [Dian Yu](https://arxiv.org/search/cs?searchtype=author&query=Yu,+D), [Nan Du](https://arxiv.org/search/cs?searchtype=author&query=Du,+N), [Izhak Shafran](https://arxiv.org/search/cs?searchtype=author&query=Shafran,+I), [Karthik Narasimhan](https://arxiv.org/search/cs?searchtype=author&query=Narasimhan,+K), [Yuan Cao](https://arxiv.org/search/cs?searchtype=author&query=Cao,+Y)\nView a PDF of the paper titled ReAct: Synergizing Reasoning and Acting in Language Models, by Shunyu Yao and 6 other authors\n[View PDF](https://arxiv.org/pdf/2210.03629)\n> Abstract:While large language models (LLMs) have demonstrated impressive capabilities across tasks in language understanding and interactive decision making, their abilities for reasoning (e.g. chain-of-thought prompting) and acting (e.g. action plan generation) have primarily been studied as separate topics. In this paper, we explore the use of LLMs to generate both reasoning traces and task-specific actions in an interleaved manner, allowing for greater synergy between the two: reasoning traces help the model induce, track, and update action plans as well as handle exceptions, while actions allow it to interface with external sources, such as knowledge bases or environments, to gather additional information. We apply our approach, named ReAct, to a diverse set of language and decision making tasks and demonstrate its effectiveness over state-of-the-art baselines, as well as improved human interpretability and trustworthiness over methods without reasoning or acting components. Concretely, on question answering (HotpotQA) and fact verification (Fever), ReAct overcomes issues of hallucination and error propagation prevalent in chain-of-thought reasoning by interacting with a simple Wikipedia API, and generates human-like task-solving trajectories that are more interpretable than baselines without reasoning traces. On two interactive decision making benchmarks (ALFWorld and WebShop), ReAct outperforms imitation and reinforcement learning methods by an absolute success rate of 34% and 10% respectively, while being prompted with only one or two in-context examples. Project site with code: [this https URL](https://react-lm.github.io)",
+                            "sources": [
+                                "file:///Users/schoolofai/Downloads/S13Code/sandbox/papers/react.txt"
+                            ]
+                        },
+                        {
+                            "id": "mem_782e0f35ff754f1596d8f98de9737c48",
+                            "kind": "document_chunk",
+                            "text": "#  Title:Attention Is All You Need\nAuthors:[Ashish Vaswani](https://arxiv.org/search/cs?searchtype=author&query=Vaswani,+A), [Noam Shazeer](https://arxiv.org/search/cs?searchtype=author&query=Shazeer,+N), [Niki Parmar](https://arxiv.org/search/cs?searchtype=author&query=Parmar,+N), [Jakob Uszkoreit](https://arxiv.org/search/cs?searchtype=author&query=Uszkoreit,+J), [Llion Jones](https://arxiv.org/search/cs?searchtype=author&query=Jones,+L), [Aidan N. Gomez](https://arxiv.org/search/cs?searchtype=author&query=Gomez,+A+N), [Lukasz Kaiser](https://arxiv.org/search/cs?searchtype=author&query=Kaiser,+L), [Illia Polosukhin](https://arxiv.org/search/cs?searchtype=author&query=Polosukhin,+I)\nView a PDF of the paper titled Attention Is All You Need, by Ashish Vaswani and 7 other authors\n[View PDF](https://arxiv.org/pdf/1706.03762) [HTML (experimental)](https://arxiv.org/html/1706.03762v7)\n> Abstract:The dominant sequence transduction models are based on complex recurrent or convolutional neural networks in an encoder-decoder configuration. The best performing models also connect the encoder and decoder through an attention mechanism. We propose a new simple network architecture, the Transformer, based solely on attention mechanisms, dispensing with recurrence and convolutions entirely. Experiments on two machine translation tasks show these models to be superior in quality while being more parallelizable and requiring significantly less time to train. Our model achieves 28.4 BLEU on the WMT 2014 English-to-German translation task, improving over the existing best results, including ensembles by over 2 BLEU. On the WMT 2014 English-to-French translation task, our model establishes a new single-model state-of-the-art BLEU score of 41.8 after training for 3.5 days on eight GPUs, a small fraction of the training costs of the best models from the literature. We show that the Transformer generalizes well to other tasks by applying it successfully to English constituency parsing both with large and limited training data.",
+                            "sources": [
+                                "file:///Users/schoolofai/Downloads/S13Code/sandbox/papers/attention.txt"
+                            ]
+                        },
+                        {
+                            "id": "mem_d09b3970655d471ab0f9996ae0c9a7cb",
+                            "kind": "document_chunk",
+                            "text": "#  Title:Chain-of-Thought Prompting Elicits Reasoning in Large Language Models\nAuthors:[Jason Wei](https://arxiv.org/search/cs?searchtype=author&query=Wei,+J), [Xuezhi Wang](https://arxiv.org/search/cs?searchtype=author&query=Wang,+X), [Dale Schuurmans](https://arxiv.org/search/cs?searchtype=author&query=Schuurmans,+D), [Maarten Bosma](https://arxiv.org/search/cs?searchtype=author&query=Bosma,+M), [Brian Ichter](https://arxiv.org/search/cs?searchtype=author&query=Ichter,+B), [Fei Xia](https://arxiv.org/search/cs?searchtype=author&query=Xia,+F), [Ed Chi](https://arxiv.org/search/cs?searchtype=author&query=Chi,+E), [Quoc Le](https://arxiv.org/search/cs?searchtype=author&query=Le,+Q), [Denny Zhou](https://arxiv.org/search/cs?searchtype=author&query=Zhou,+D)\nView a PDF of the paper titled Chain-of-Thought Prompting Elicits Reasoning in Large Language Models, by Jason Wei and 8 other authors\n[View PDF](https://arxiv.org/pdf/2201.11903)\n> Abstract:We explore how generating a chain of thought -- a series of intermediate reasoning steps -- significantly improves the ability of large language models to perform complex reasoning. In particular, we show how such reasoning abilities emerge naturally in sufficiently large language models via a simple method called chain of thought prompting, where a few chain of thought demonstrations are provided as exemplars in prompting. Experiments on three large language models show that chain of thought prompting improves performance on a range of arithmetic, commonsense, and symbolic reasoning tasks. The empirical gains can be striking. For instance, prompting a 540B-parameter language model with just eight chain of thought exemplars achieves state of the art accuracy on the GSM8K benchmark of math word problems, surpassing even finetuned GPT-3 with a verifier.",
+                            "sources": [
+                                "file:///Users/schoolofai/Downloads/S13Code/sandbox/papers/cot.txt"
+                            ]
+                        },
+                        {
+                            "id": "mem_7fc6e1195f40422b8d6f66080d0c6b11",
+                            "kind": "document_chunk",
+                            "text": "#  Title:Direct Preference Optimization: Your Language Model is Secretly a Reward Model\nAuthors:[Rafael Rafailov](https://arxiv.org/search/cs?searchtype=author&query=Rafailov,+R), [Archit Sharma](https://arxiv.org/search/cs?searchtype=author&query=Sharma,+A), [Eric Mitchell](https://arxiv.org/search/cs?searchtype=author&query=Mitchell,+E), [Stefano Ermon](https://arxiv.org/search/cs?searchtype=author&query=Ermon,+S), [Christopher D. Manning](https://arxiv.org/search/cs?searchtype=author&query=Manning,+C+D), [Chelsea Finn](https://arxiv.org/search/cs?searchtype=author&query=Finn,+C)\nView a PDF of the paper titled Direct Preference Optimization: Your Language Model is Secretly a Reward Model, by Rafael Rafailov and 5 other authors\n[View PDF](https://arxiv.org/pdf/2305.18290) [HTML (experimental)](https://arxiv.org/html/2305.18290v3)\n> Abstract:While large-scale unsupervised language models (LMs) learn broad world knowledge and some reasoning skills, achieving precise control of their behavior is difficult due to the completely unsupervised nature of their training. Existing methods for gaining such steerability collect human labels of the relative quality of model generations and fine-tune the unsupervised LM to align with these preferences, often with reinforcement learning from human feedback (RLHF). However, RLHF is a complex and often unstable procedure, first fitting a reward model that reflects the human preferences, and then fine-tuning the large unsupervised LM using reinforcement learning to maximize this estimated reward without drifting too far from the original model. In this paper we introduce a new parameterization of the reward model in RLHF that enables extraction of the corresponding optimal policy in closed form, allowing us to solve the standard RLHF problem with only a simple classification loss. The resulting algorithm, which we call Direct Preference Optimization (DPO), is stable, performant, and computationally lightweight, eliminating the need for sampling from the LM during fine-tuning or performing significant hyperparameter tuning. Our experiments show that DPO can fine-tune LMs to align with human preferences as well as or better than existing methods. Notably, fine-tuning with DPO exceeds PPO-based RLHF in ability to control sentiment of generations, and matches or improves response quality in summarization and single-turn dialogue while being substantially simpler to implement and train.",
+                            "sources": [
+                                "file:///Users/schoolofai/Downloads/S13Code/sandbox/papers/dpo.txt"
+                            ]
+                        },
+                        {
+                            "id": "mem_f514ae0e4063471990af0e748ab729b8",
+                            "kind": "document_chunk",
+                            "text": "#  Title:LoRA: Low-Rank Adaptation of Large Language Models\nAuthors:[Edward J. Hu](https://arxiv.org/search/cs?searchtype=author&query=Hu,+E+J), [Yelong Shen](https://arxiv.org/search/cs?searchtype=author&query=Shen,+Y), [Phillip Wallis](https://arxiv.org/search/cs?searchtype=author&query=Wallis,+P), [Zeyuan Allen-Zhu](https://arxiv.org/search/cs?searchtype=author&query=Allen-Zhu,+Z), [Yuanzhi Li](https://arxiv.org/search/cs?searchtype=author&query=Li,+Y), [Shean Wang](https://arxiv.org/search/cs?searchtype=author&query=Wang,+S), [Lu Wang](https://arxiv.org/search/cs?searchtype=author&query=Wang,+L), [Weizhu Chen](https://arxiv.org/search/cs?searchtype=author&query=Chen,+W)\nView a PDF of the paper titled LoRA: Low-Rank Adaptation of Large Language Models, by Edward J. Hu and 7 other authors\n[View PDF](https://arxiv.org/pdf/2106.09685) [HTML (experimental)](https://arxiv.org/html/2106.09685v2)\n> Abstract:An important paradigm of natural language processing consists of large-scale pre-training on general domain data and adaptation to particular tasks or domains. As we pre-train larger models, full fine-tuning, which retrains all model parameters, becomes less feasible. Using GPT-3 175B as an example -- deploying independent instances of fine-tuned models, each with 175B parameters, is prohibitively expensive. We propose Low-Rank Adaptation, or LoRA, which freezes the pre-trained model weights and injects trainable rank decomposition matrices into each layer of the Transformer architecture, greatly reducing the number of trainable parameters for downstream tasks. Compared to GPT-3 175B fine-tuned with Adam, LoRA can reduce the number of trainable parameters by 10,000 times and the GPU memory requirement by 3 times. LoRA performs on-par or better than fine-tuning in model quality on RoBERTa, DeBERTa, GPT-2, and GPT-3, despite having fewer trainable parameters, a higher training throughput, and, unlike adapters, no additional inference latency. We also provide an empirical investigation into rank-deficiency in language model adaptation, which sheds light on the efficacy of LoRA. We release a package that facilitates the integration of LoRA with PyTorch models and provide our implementations and model checkpoints for RoBERTa, DeBERTa, and GPT-2 at [this https URL](https://github.com/microsoft/LoRA).",
+                            "sources": [
+                                "file:///Users/schoolofai/Downloads/S13Code/sandbox/papers/lora.txt"
+                            ]
+                        }
+                    ]
+                }
+            }
+        },
+        "edges": [
+            [
+                "recall",
+                "answer"
+            ]
+        ]
+    },
+    "trace": {
+        "planner": {
+            "mode": "deterministic"
+        },
+        "agents": {
+            "answer": {
+                "agent": "answer_with_evidence",
+                "skill": "answer_with_evidence",
+                "state": "failed",
+                "provider": null,
+                "model": null
+            },
+            "recall": {
+                "agent": "memory_recall",
+                "skill": "memory_recall",
+                "state": "succeeded",
+                "provider": null,
+                "model": null
+            }
+        }
+    },
+    "events": [
+        {
+            "sequence": 117,
+            "kind": "run_started",
+            "node_id": null,
+            "payload": {}
+        },
+        {
+            "sequence": 118,
+            "kind": "graph_patched",
+            "node_id": null,
+            "payload": {
+                "trigger_event": 117,
+                "reason": "first frontier selected for memory",
+                "add": [
+                    "recall"
+                ],
+                "connect": [],
+                "cancel": [],
+                "wait": [],
+                "resume": [],
+                "finish": false
+            }
+        },
+        {
+            "sequence": 119,
+            "kind": "task_started",
+            "node_id": "recall",
+            "payload": {
+                "skill": "memory_recall",
+                "agent": "memory_recall"
+            }
+        },
+        {
+            "sequence": 120,
+            "kind": "task_succeeded",
+            "node_id": "recall",
+            "payload": {
+                "hits": [
+                    {
+                        "id": "mem_1bc4e9a2bd814889ba1b68348718cd04",
+                        "kind": "document_chunk",
+                        "text": "#  Title:ReAct: Synergizing Reasoning and Acting in Language Models\nAuthors:[Shunyu Yao](https://arxiv.org/search/cs?searchtype=author&query=Yao,+S), [Jeffrey Zhao](https://arxiv.org/search/cs?searchtype=author&query=Zhao,+J), [Dian Yu](https://arxiv.org/search/cs?searchtype=author&query=Yu,+D), [Nan Du](https://arxiv.org/search/cs?searchtype=author&query=Du,+N), [Izhak Shafran](https://arxiv.org/search/cs?searchtype=author&query=Shafran,+I), [Karthik Narasimhan](https://arxiv.org/search/cs?searchtype=author&query=Narasimhan,+K), [Yuan Cao](https://arxiv.org/search/cs?searchtype=author&query=Cao,+Y)\nView a PDF of the paper titled ReAct: Synergizing Reasoning and Acting in Language Models, by Shunyu Yao and 6 other authors\n[View PDF](https://arxiv.org/pdf/2210.03629)\n> Abstract:While large language models (LLMs) have demonstrated impressive capabilities across tasks in language understanding and interactive decision making, their abilities for reasoning (e.g. chain-of-thought prompting) and acting (e.g. action plan generation) have primarily been studied as separate topics. In this paper, we explore the use of LLMs to generate both reasoning traces and task-specific actions in an interleaved manner, allowing for greater synergy between the two: reasoning traces help the model induce, track, and update action plans as well as handle exceptions, while actions allow it to interface with external sources, such as knowledge bases or environments, to gather additional information. We apply our approach, named ReAct, to a diverse set of language and decision making tasks and demonstrate its effectiveness over state-of-the-art baselines, as well as improved human interpretability and trustworthiness over methods without reasoning or acting components. Concretely, on question answering (HotpotQA) and fact verification (Fever), ReAct overcomes issues of hallucination and error propagation prevalent in chain-of-thought reasoning by interacting with a simple Wikipedia API, and generates human-like task-solving trajectories that are more interpretable than baselines without reasoning traces. On two interactive decision making benchmarks (ALFWorld and WebShop), ReAct outperforms imitation and reinforcement learning methods by an absolute success rate of 34% and 10% respectively, while being prompted with only one or two in-context examples. Project site with code: [this https URL](https://react-lm.github.io)",
+                        "sources": [
+                            "file:///Users/schoolofai/Downloads/S13Code/sandbox/papers/react.txt"
+                        ]
+                    },
+                    {
+                        "id": "mem_782e0f35ff754f1596d8f98de9737c48",
+                        "kind": "document_chunk",
+                        "text": "#  Title:Attention Is All You Need\nAuthors:[Ashish Vaswani](https://arxiv.org/search/cs?searchtype=author&query=Vaswani,+A), [Noam Shazeer](https://arxiv.org/search/cs?searchtype=author&query=Shazeer,+N), [Niki Parmar](https://arxiv.org/search/cs?searchtype=author&query=Parmar,+N), [Jakob Uszkoreit](https://arxiv.org/search/cs?searchtype=author&query=Uszkoreit,+J), [Llion Jones](https://arxiv.org/search/cs?searchtype=author&query=Jones,+L), [Aidan N. Gomez](https://arxiv.org/search/cs?searchtype=author&query=Gomez,+A+N), [Lukasz Kaiser](https://arxiv.org/search/cs?searchtype=author&query=Kaiser,+L), [Illia Polosukhin](https://arxiv.org/search/cs?searchtype=author&query=Polosukhin,+I)\nView a PDF of the paper titled Attention Is All You Need, by Ashish Vaswani and 7 other authors\n[View PDF](https://arxiv.org/pdf/1706.03762) [HTML (experimental)](https://arxiv.org/html/1706.03762v7)\n> Abstract:The dominant sequence transduction models are based on complex recurrent or convolutional neural networks in an encoder-decoder configuration. The best performing models also connect the encoder and decoder through an attention mechanism. We propose a new simple network architecture, the Transformer, based solely on attention mechanisms, dispensing with recurrence and convolutions entirely. Experiments on two machine translation tasks show these models to be superior in quality while being more parallelizable and requiring significantly less time to train. Our model achieves 28.4 BLEU on the WMT 2014 English-to-German translation task, improving over the existing best results, including ensembles by over 2 BLEU. On the WMT 2014 English-to-French translation task, our model establishes a new single-model state-of-the-art BLEU score of 41.8 after training for 3.5 days on eight GPUs, a small fraction of the training costs of the best models from the literature. We show that the Transformer generalizes well to other tasks by applying it successfully to English constituency parsing both with large and limited training data.",
+                        "sources": [
+                            "file:///Users/schoolofai/Downloads/S13Code/sandbox/papers/attention.txt"
+                        ]
+                    },
+                    {
+                        "id": "mem_d09b3970655d471ab0f9996ae0c9a7cb",
+                        "kind": "document_chunk",
+                        "text": "#  Title:Chain-of-Thought Prompting Elicits Reasoning in Large Language Models\nAuthors:[Jason Wei](https://arxiv.org/search/cs?searchtype=author&query=Wei,+J), [Xuezhi Wang](https://arxiv.org/search/cs?searchtype=author&query=Wang,+X), [Dale Schuurmans](https://arxiv.org/search/cs?searchtype=author&query=Schuurmans,+D), [Maarten Bosma](https://arxiv.org/search/cs?searchtype=author&query=Bosma,+M), [Brian Ichter](https://arxiv.org/search/cs?searchtype=author&query=Ichter,+B), [Fei Xia](https://arxiv.org/search/cs?searchtype=author&query=Xia,+F), [Ed Chi](https://arxiv.org/search/cs?searchtype=author&query=Chi,+E), [Quoc Le](https://arxiv.org/search/cs?searchtype=author&query=Le,+Q), [Denny Zhou](https://arxiv.org/search/cs?searchtype=author&query=Zhou,+D)\nView a PDF of the paper titled Chain-of-Thought Prompting Elicits Reasoning in Large Language Models, by Jason Wei and 8 other authors\n[View PDF](https://arxiv.org/pdf/2201.11903)\n> Abstract:We explore how generating a chain of thought -- a series of intermediate reasoning steps -- significantly improves the ability of large language models to perform complex reasoning. In particular, we show how such reasoning abilities emerge naturally in sufficiently large language models via a simple method called chain of thought prompting, where a few chain of thought demonstrations are provided as exemplars in prompting. Experiments on three large language models show that chain of thought prompting improves performance on a range of arithmetic, commonsense, and symbolic reasoning tasks. The empirical gains can be striking. For instance, prompting a 540B-parameter language model with just eight chain of thought exemplars achieves state of the art accuracy on the GSM8K benchmark of math word problems, surpassing even finetuned GPT-3 with a verifier.",
+                        "sources": [
+                            "file:///Users/schoolofai/Downloads/S13Code/sandbox/papers/cot.txt"
+                        ]
+                    },
+                    {
+                        "id": "mem_7fc6e1195f40422b8d6f66080d0c6b11",
+                        "kind": "document_chunk",
+                        "text": "#  Title:Direct Preference Optimization: Your Language Model is Secretly a Reward Model\nAuthors:[Rafael Rafailov](https://arxiv.org/search/cs?searchtype=author&query=Rafailov,+R), [Archit Sharma](https://arxiv.org/search/cs?searchtype=author&query=Sharma,+A), [Eric Mitchell](https://arxiv.org/search/cs?searchtype=author&query=Mitchell,+E), [Stefano Ermon](https://arxiv.org/search/cs?searchtype=author&query=Ermon,+S), [Christopher D. Manning](https://arxiv.org/search/cs?searchtype=author&query=Manning,+C+D), [Chelsea Finn](https://arxiv.org/search/cs?searchtype=author&query=Finn,+C)\nView a PDF of the paper titled Direct Preference Optimization: Your Language Model is Secretly a Reward Model, by Rafael Rafailov and 5 other authors\n[View PDF](https://arxiv.org/pdf/2305.18290) [HTML (experimental)](https://arxiv.org/html/2305.18290v3)\n> Abstract:While large-scale unsupervised language models (LMs) learn broad world knowledge and some reasoning skills, achieving precise control of their behavior is difficult due to the completely unsupervised nature of their training. Existing methods for gaining such steerability collect human labels of the relative quality of model generations and fine-tune the unsupervised LM to align with these preferences, often with reinforcement learning from human feedback (RLHF). However, RLHF is a complex and often unstable procedure, first fitting a reward model that reflects the human preferences, and then fine-tuning the large unsupervised LM using reinforcement learning to maximize this estimated reward without drifting too far from the original model. In this paper we introduce a new parameterization of the reward model in RLHF that enables extraction of the corresponding optimal policy in closed form, allowing us to solve the standard RLHF problem with only a simple classification loss. The resulting algorithm, which we call Direct Preference Optimization (DPO), is stable, performant, and computationally lightweight, eliminating the need for sampling from the LM during fine-tuning or performing significant hyperparameter tuning. Our experiments show that DPO can fine-tune LMs to align with human preferences as well as or better than existing methods. Notably, fine-tuning with DPO exceeds PPO-based RLHF in ability to control sentiment of generations, and matches or improves response quality in summarization and single-turn dialogue while being substantially simpler to implement and train.",
+                        "sources": [
+                            "file:///Users/schoolofai/Downloads/S13Code/sandbox/papers/dpo.txt"
+                        ]
+                    },
+                    {
+                        "id": "mem_f514ae0e4063471990af0e748ab729b8",
+                        "kind": "document_chunk",
+                        "text": "#  Title:LoRA: Low-Rank Adaptation of Large Language Models\nAuthors:[Edward J. Hu](https://arxiv.org/search/cs?searchtype=author&query=Hu,+E+J), [Yelong Shen](https://arxiv.org/search/cs?searchtype=author&query=Shen,+Y), [Phillip Wallis](https://arxiv.org/search/cs?searchtype=author&query=Wallis,+P), [Zeyuan Allen-Zhu](https://arxiv.org/search/cs?searchtype=author&query=Allen-Zhu,+Z), [Yuanzhi Li](https://arxiv.org/search/cs?searchtype=author&query=Li,+Y), [Shean Wang](https://arxiv.org/search/cs?searchtype=author&query=Wang,+S), [Lu Wang](https://arxiv.org/search/cs?searchtype=author&query=Wang,+L), [Weizhu Chen](https://arxiv.org/search/cs?searchtype=author&query=Chen,+W)\nView a PDF of the paper titled LoRA: Low-Rank Adaptation of Large Language Models, by Edward J. Hu and 7 other authors\n[View PDF](https://arxiv.org/pdf/2106.09685) [HTML (experimental)](https://arxiv.org/html/2106.09685v2)\n> Abstract:An important paradigm of natural language processing consists of large-scale pre-training on general domain data and adaptation to particular tasks or domains. As we pre-train larger models, full fine-tuning, which retrains all model parameters, becomes less feasible. Using GPT-3 175B as an example -- deploying independent instances of fine-tuned models, each with 175B parameters, is prohibitively expensive. We propose Low-Rank Adaptation, or LoRA, which freezes the pre-trained model weights and injects trainable rank decomposition matrices into each layer of the Transformer architecture, greatly reducing the number of trainable parameters for downstream tasks. Compared to GPT-3 175B fine-tuned with Adam, LoRA can reduce the number of trainable parameters by 10,000 times and the GPU memory requirement by 3 times. LoRA performs on-par or better than fine-tuning in model quality on RoBERTa, DeBERTa, GPT-2, and GPT-3, despite having fewer trainable parameters, a higher training throughput, and, unlike adapters, no additional inference latency. We also provide an empirical investigation into rank-deficiency in language model adaptation, which sheds light on the efficacy of LoRA. We release a package that facilitates the integration of LoRA with PyTorch models and provide our implementations and model checkpoints for RoBERTa, DeBERTa, and GPT-2 at [this https URL](https://github.com/microsoft/LoRA).",
+                        "sources": [
+                            "file:///Users/schoolofai/Downloads/S13Code/sandbox/papers/lora.txt"
+                        ]
+                    }
+                ]
+            }
+        },
+        {
+            "sequence": 121,
+            "kind": "graph_patched",
+            "node_id": null,
+            "payload": {
+                "trigger_event": 120,
+                "reason": "authorized retrieval completed",
+                "add": [
+                    "answer"
+                ],
+                "connect": [
+                    [
+                        "recall",
+                        "answer"
+                    ]
+                ],
+                "cancel": [],
+                "wait": [],
+                "resume": [],
+                "finish": false
+            }
+        },
+        {
+            "sequence": 122,
+            "kind": "task_started",
+            "node_id": "answer",
+            "payload": {
+                "skill": "answer_with_evidence",
+                "agent": "answer_with_evidence"
+            }
+        },
+        {
+            "sequence": 123,
+            "kind": "task_failed",
+            "node_id": "answer",
+            "payload": {
+                "error": "RuntimeError: GLC /v1/chat returned 400: {\"detail\":\"unknown provider 'ollama'. Try one of: [] or shortcuts ['g', 'gem', 'gemini', 'n', 'nv', 'nvidia', 'o', 'oll', 'ollama', 'gr', 'groq', 'c', 'cer', 'cerebras', 'or', 'opr', 'openrouter', 'gh', 'ghb', 'github']\"}"
+            }
+        },
+        {
+            "sequence": 124,
+            "kind": "graph_patched",
+            "node_id": null,
+            "payload": {
+                "trigger_event": 123,
+                "reason": "answer worker failed; failure retained in journal",
+                "add": [],
+                "connect": [],
+                "cancel": [],
+                "wait": [],
+                "resume": [],
+                "finish": true
+            }
+        }
+    ]
+}
