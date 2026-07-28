@@ -39,6 +39,34 @@ CITIES = ("London", "Berlin", "Paris")
 QUORUM = 2  # how many successes trigger distillation + cancel the rest
 
 
+# ── Proof-level deterministic skill stubs ────────────────────────────────────
+# These are exported so external callers (README example, notebooks) can import
+# a self-contained SKILLS dict without re-implementing the stubs.
+
+async def _city_skill(task: TaskSpec) -> dict:
+    """Deterministic stub: returns city population data immediately."""
+    city = task.input.get("city", "Unknown")
+    pop = {"London": "9.5M", "Berlin": "3.7M", "Paris": "2.1M"}.get(city, "1.0M")
+    return {"city": city, "population": pop}
+
+
+async def _distill_skill(task: TaskSpec) -> dict:
+    sources = task.input.get("sources", [])
+    return {"closest_pair": sources[:QUORUM], "summary": "distilled"}
+
+
+async def _answer_skill(task: TaskSpec) -> dict:
+    return {"answer": "Speculative quorum synthesis complete."}
+
+
+# The canonical proof-run SKILLS mapping.  Import this alongside SpeculativeQuorumPlanner.
+SKILLS: dict = {
+    "researcher": _city_skill,
+    "distiller": _distill_skill,
+    "formatter": _answer_skill,
+}
+
+
 class SpeculativeQuorumPlanner:
     """Outcome-driven planner: speculative parallel expansion with quorum cancellation."""
 

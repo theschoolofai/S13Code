@@ -26,32 +26,10 @@ import pytest
 
 from s13code.core.live_graph import GraphPatch, GraphStore, LiveGraphExecutor, NodeState, TaskSpec
 from s13code.core.live_graph.store import GraphMutationError
-from s13code.speculative_planner import CITIES, QUORUM, SpeculativeQuorumPlanner
+from s13code.speculative_planner import CITIES, QUORUM, SKILLS, SpeculativeQuorumPlanner
 
 
-# ── Helpers ──────────────────────────────────────────────────────────────────
-
-async def _city_skill(task: TaskSpec) -> dict:
-    """Deterministic stub: each city returns instantly."""
-    city = task.input.get("city", "Unknown")
-    pop = {"London": "9.5M", "Berlin": "3.7M", "Paris": "2.1M"}.get(city, "1.0M")
-    return {"city": city, "population": pop}
-
-
-async def _distill_skill(task: TaskSpec) -> dict:
-    sources = task.input.get("sources", [])
-    return {"closest_pair": sources[:QUORUM], "summary": "distilled"}
-
-
-async def _answer_skill(task: TaskSpec) -> dict:
-    return {"answer": "Speculative quorum synthesis complete."}
-
-
-SKILLS = {
-    "researcher": _city_skill,
-    "distiller": _distill_skill,
-    "formatter": _answer_skill,
-}
+# SKILLS is imported from speculative_planner (single source of truth).
 
 
 # ── Test 1: happy path ────────────────────────────────────────────────────────
