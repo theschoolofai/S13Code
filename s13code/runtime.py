@@ -23,6 +23,30 @@ from s13code.tools import fetch_url, sandbox_files, sandbox_path, web_search
 TextLLM = Callable[[str, str], Awaitable[dict[str, Any]]]
 
 
+def _strip_correction_prefix(text: str) -> tuple[str, bool]:
+    corrected = re.sub(r"^\s*correction\s*:\s*", "", text, flags=re.I)
+    return corrected, corrected != text
+
+
+def _canonical_fact_text(text: str) -> str:
+    birthday = re.search(r"(?:my\s+)?mom(?:'s)?\s+birthday\s+is\s+(\d{1,2}\s+[A-Za-z]+\s+\d{4})",
+                         text, re.I)
+    if birthday:
+        return f"Mom's birthday is {birthday.group(1)}."
+    return text.strip()
+
+
+def _fact_key(text: str) -> str | None:
+    lowered = text.lower()
+    if "mom" in lowered and "birthday" in lowered:
+        return "mom_birthday"
+    if "budget" in lowered:
+        return "budget"
+    if "quota" in lowered:
+        return "quota"
+    return None
+
+
 def _work_intent(prompt: str) -> tuple[str, list[TaskSpec]]:
     """Choose the first useful frontier from the non-browser skill surface.
 
@@ -240,7 +264,13 @@ class S13Runtime:
                 # answer. Episodes remain useful context but must not become
                 # the apparent source of the user's own birthday/preference.
                 hits = sorted(hits, key=lambda hit: 0 if hit.kind is MemoryKind.FACT else
-                              (1 if hit.kind is not MemoryKind.EPISODE else 2))[:5]
+                              (1 if hit.kind is not MemoryKind.EPISODE else 2))
+                current_fact_keys = {_fact_key(hit.text) for hit in hits if hit.kind is MemoryKind.FACT}
+                current_fact_keys.discard(None)
+                if current_fact_keys:
+                    hits = [hit for hit in hits
+                            if hit.kind is MemoryKind.FACT or _fact_key(hit.text) not in current_fact_keys]
+                hits = hits[:5]
             return {"hits": [{"id": hit.id, "kind": hit.kind.value, "text": hit.text,
                                "sources": [source.uri for source in hit.sources]} for hit in hits]}
 
@@ -319,17 +349,28 @@ class S13Runtime:
                     "evidence_count": len(evidence)}
 
         async def remember_explicit(task: TaskSpec) -> dict[str, Any]:
-            fact_text = task.input["text"]
-            birthday = re.search(r"(?:my\s+)?mom(?:'s)?\s+birthday\s+is\s+(\d{1,2}\s+[A-Za-z]+\s+\d{4})",
-                                 fact_text, re.I)
-            if birthday:
-                fact_text = f"Mom's birthday is {birthday.group(1)}."
+            fact_text, is_correction = _strip_correction_prefix(task.input["text"])
+            fact_text = _canonical_fact_text(fact_text)
+            key = _fact_key(fact_text)
+            if is_correction and key is None:
+                return {"fact": None, "review_required": True,
+                        "reason": "ambiguous_correction: no supported fact key found"}
+            supersedes_id = None
+            if is_correction:
+                candidates = runtime.memory.recall(fact_text, scope, kinds=[MemoryKind.FACT], limit=16)
+                for candidate in candidates:
+                    if _fact_key(candidate.text) == key:
+                        supersedes_id = candidate.id
+                        break
             record = runtime.memory.write(MemoryRecord(
                 MemoryKind.FACT, scope, fact_text, [user_source],
-                Principal("gateway", "gateway"), metadata={"run_id": run_id, "promotion": "explicit_user_request"},
+                Principal("gateway", "gateway"), metadata={"run_id": run_id, "promotion": "explicit_user_request",
+                                                           "correction": is_correction, "fact_key": key},
+                supersedes_id=supersedes_id,
             ))
             return {"fact": {"id": record.id, "kind": record.kind.value, "text": record.text,
-                              "sources": [source.uri for source in record.sources]}}
+                              "sources": [source.uri for source in record.sources],
+                              "supersedes_id": record.supersedes_id, "metadata": record.metadata}}
 
         async def run_search(task: TaskSpec) -> dict[str, Any]:
             return await web_search(task.input["query"], max_results=int(task.input.get("max_results", 3)))

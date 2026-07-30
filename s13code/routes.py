@@ -49,6 +49,7 @@ class SearchBody(ScopeBody):
     query: str = Field(min_length=1, max_length=20_000)
     limit: int = Field(default=5, ge=1, le=50)
     kinds: list[MemoryKind] | None = None
+    include_history: bool = False
 
 
 @router.post("/runs")
@@ -90,10 +91,12 @@ async def document(body: IndexBody, request: Request):
 @router.post("/memory/search")
 async def memory_search(body: SearchBody, request: Request):
     hits = request.app.state.s13_runtime.memory.recall(body.query, body.scope(),
-                                                       kinds=body.kinds, limit=body.limit)
+                                                       kinds=body.kinds, limit=body.limit,
+                                                       include_history=body.include_history)
     return {"query": body.query, "hits": [{"id": hit.id, "kind": hit.kind.value,
             "text": hit.text, "sources": [source.uri for source in hit.sources],
-            "metadata": hit.metadata} for hit in hits]}
+            "metadata": hit.metadata, "status": hit.status,
+            "supersedes_id": hit.supersedes_id} for hit in hits]}
 
 
 @router.get("/runs/{run_id}")
