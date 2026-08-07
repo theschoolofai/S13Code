@@ -6,11 +6,12 @@ from .core import (
     GraphSnapshot,
     LiveGraphExecutor,
     NodeState,
+    RetryPolicy,
     TaskSpec,
 )
 from .store import GraphStore
 
 __all__ = [
     "Event", "GraphPatch", "GraphSnapshot", "GraphStore",
-    "LiveGraphExecutor", "NodeState", "TaskSpec",
+    "LiveGraphExecutor", "NodeState", "RetryPolicy", "TaskSpec",
 ]

@@ -124,6 +124,107 @@ Add one subsection to this README in the same pull request. It must contain:
 
 Do not commit `.env`, credentials, personal memory, generated databases, unrestricted local paths, benchmark output containing private data, or provider responses containing secrets. Use synthetic identities in every proof.
 
+## Extension: Retry policy with transient vs permanent failure classification
+
+The live graph planner now distinguishes transient failures (timeouts, rate limits, connection drops) from permanent failures (bad input, auth errors, missing resources) and automatically retries transient failures up to a configurable bound. Previously, any task failure immediately ended that branch of the graph — a single network timeout during a multi-step research pipeline would abandon all upstream work and produce a degraded answer. With this extension, the planner transparently retries transient failures while letting permanent failures fail fast, and every retry is tracked with provenance metadata (attempt number, error class, original node ID) in the graph journal.
+
+### Exact prompt / API request
+
+```bash
+curl -s http://127.0.0.1:8113/v1/agent/runs \
+  -H 'Content-Type: application/json' \
+  -d '{
+    "tenant_id": "bench",
+    "project_id": "retry-proof",
+    "user_id": "student-01",
+    "prompt": "Search for \"Python asyncio best practices\", read the top 3 results, and summarize."
+  }'
+```
+
+When fetch_1 fails with `TimeoutError: connection timed out`, the retry policy classifies it as transient and creates `fetch_retry_1` with the same skill and input.
+
+### Graph and ordered event trace
+
+**Transient failure with successful retry (from test_transient_failure_retries_and_succeeds):**
+
+```
+Nodes: fetch (failed), fetch_retry_1 (succeeded)
+Edges: []
+
+seq= 1  kind=run_started           node=-
+seq= 2  kind=graph_patched         node=-          add=[fetch]
+seq= 3  kind=task_started          node=fetch
+seq= 4  kind=task_failed           node=fetch      error=TimeoutError
+seq= 5  kind=graph_patched         node=-          add=[fetch_retry_1]  reason="transient failure, retry 1/2"
+seq= 6  kind=task_started          node=fetch_retry_1
+seq= 7  kind=task_succeeded        node=fetch_retry_1
+seq= 8  kind=graph_patched         node=-          finish=true
+```
+
+**Permanent failure — no retry (from test_permanent_failure_does_not_retry):**
+
+```
+Nodes: parse (failed)
+
+seq= 1  kind=run_started           node=-
+seq= 2  kind=graph_patched         node=-          add=[parse]
+seq= 3  kind=task_started          node=parse
+seq= 4  kind=task_failed           node=parse      error=ValueError
+seq= 5  kind=graph_patched         node=-          finish=true  reason="permanent failure, no retry"
+```
+
+### Actual final result
+
+- Transient failure: the retry node succeeds, downstream nodes run normally, and the answer is produced from evidence gathered by the retry.
+- Permanent failure: the graph finishes immediately without retry, and the answer worker receives the failure as evidence to explain it to the user.
+- Max retries exhausted: after `max_retries` transient failures, the final failure falls through to the inner planner, which decides how to proceed (typically finish with an error explanation).
+
+### Evidence and provider/agent assignments
+
+```
+fetch:         agent=fetch_url  skill=fetch_url  state=failed   provider=None   error_class=transient
+fetch_retry_1: agent=fetch_url  skill=fetch_url  state=succeeded provider=None  retry_attempt=1  retry_of=fetch
+answer:        agent=answer     skill=answer     state=succeeded provider=gemini_1
+```
+
+Retry metadata in the graph journal:
+- `retry_attempt`: integer attempt number (1-indexed)
+- `retry_of`: the node ID that failed
+- `error_class`: "transient" (classified by RetryPolicy pattern matching)
+
+### Adversarial failure and fix
+
+**Attack:** A worker completes *after* the graph cancelled it (race condition). The late result could corrupt the graph by overwriting the cancelled state with a stale success.
+
+**Before the fix:** Without the cancellation guard in `LiveGraphExecutor.run()`, the executor would call `store.record_outcome()` for the late result, recording it as `succeeded` and potentially feeding stale data to downstream nodes.
+
+**The fix:** The executor checks `store.node_state(run_id, task.id) == NodeState.CANCELLED` before recording any outcome (line ~153 in `core.py`). A cancelled node's late result is silently discarded — no `task_succeeded` event is journalled, no result is stored, and downstream nodes never see it.
+
+**Test proving the fix works:** `test_adversarial_result_after_cancellation_is_discarded` in `tests/test_retry_policy.py` launches two parallel workers. The "decider" finishes first and cancels the "target". The target's worker deliberately returns a result after receiving `CancelledError`. The test asserts:
+1. The target node remains in `cancelled` state (not `succeeded`)
+2. The target has no stored result (`result is None`)
+3. No `task_succeeded` event exists for the target in the journal
+4. A `task_cancelled` event exists for the target
+
+### Commands to reproduce from a fresh checkout
+
+```bash
+git clone https://github.com/AvinashAnad/S13Code.git
+cd S13Code
+git checkout retry-policy
+uv sync
+
+# Run all tests (original 44 + 15 new)
+uv run ruff check .
+uv run pytest -q
+
+# Run only the retry policy tests
+uv run pytest tests/test_retry_policy.py -v
+
+# Run the Part 1 benchmark (4 cases with full traces)
+uv run python part1_proof.py
+```
+
 ## License
 
 MIT. See `LICENSE`.

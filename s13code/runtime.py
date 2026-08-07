@@ -14,7 +14,7 @@ from datetime import datetime, timedelta
 from pathlib import Path
 from typing import Any
 
-from s13code.core.live_graph import GraphPatch, GraphStore, LiveGraphExecutor, TaskSpec
+from s13code.core.live_graph import GraphPatch, GraphStore, LiveGraphExecutor, RetryPolicy, TaskSpec
 from s13code.core.memory import MemoryKind, MemoryRecord, MemoryScope, MemoryStore, Principal, SourceRef
 from s13code.core.memory.embeddings import OllamaNomicEmbedder
 from s13code.planner import ConstrainedGraphPatchPlanner
@@ -77,6 +77,55 @@ def _work_intent(prompt: str) -> tuple[str, list[TaskSpec]]:
                      {"query": "Tokyo Saturday weather forecast", "max_results": 3}, {"agent": "weather_researcher"}),
         ]
     return "memory", [TaskSpec("recall", "memory_recall", {"query": prompt})]
+
+
+class RetryAwarePlanner:
+    """Wraps any planner to add transient-vs-permanent retry logic.
+
+    On task_failed, the retry policy classifies the error. Transient failures
+    produce a new retry node (same skill/input, fresh id with _retry_N suffix)
+    wired to the original node's children. Permanent failures pass through to
+    the inner planner unchanged. Retry metadata tracks attempt count so the
+    policy's max_retries bound is enforced.
+    """
+
+    def __init__(self, inner, policy: RetryPolicy | None = None) -> None:
+        self.inner = inner
+        self.policy = policy or RetryPolicy()
+        self._retries: dict[str, int] = {}
+
+    def _base_node_id(self, node_id: str) -> str:
+        return re.sub(r"_retry_\d+$", "", node_id)
+
+    async def plan(self, graph, event) -> GraphPatch:
+        if event.kind == "task_failed" and event.node_id:
+            error_text = event.payload.get("error", "")
+            base_id = self._base_node_id(event.node_id)
+            attempt = self._retries.get(base_id, 0)
+
+            if self.policy.is_transient(error_text) and attempt < self.policy.max_retries:
+                self._retries[base_id] = attempt + 1
+                failed_node = graph.nodes[event.node_id]
+                retry_id = f"{base_id}_retry_{attempt + 1}"
+                retry_task = TaskSpec(
+                    retry_id, failed_node["skill"],
+                    failed_node["input"],
+                    {**failed_node.get("metadata", {}),
+                     "retry_attempt": attempt + 1,
+                     "retry_of": event.node_id,
+                     "error_class": "transient"},
+                )
+                children = [child for parent, child in graph.edges
+                            if parent == event.node_id and child not in graph.nodes
+                            or parent == event.node_id and graph.nodes[child]["state"] == "pending"]
+                connections = [(retry_id, child) for child in children]
+                return GraphPatch(
+                    add=(retry_task,),
+                    connect=tuple(connections),
+                    reason=f"transient failure on {event.node_id}, retry {attempt + 1}/{self.policy.max_retries}",
+                )
+
+        return await self.inner.plan(graph, event)
 
 
 class S13Runtime:
@@ -405,6 +454,10 @@ class S13Runtime:
         planner: Any = deterministic
         if os.getenv("S13_PLANNER_LLM", "0").lower() in {"1", "true", "yes"}:
             planner = ConstrainedGraphPatchPlanner(llm, deterministic, goal=prompt)
+        retry_policy_str = os.getenv("S13_RETRY_POLICY", "1").lower()
+        if retry_policy_str not in {"0", "false", "no"}:
+            max_retries = int(os.getenv("S13_MAX_RETRIES", "2"))
+            planner = RetryAwarePlanner(planner, RetryPolicy(max_retries=max_retries))
         role_workers = {role: run_role for role in ("distiller", "summariser", "formatter", "coder_validator")}
         report = await LiveGraphExecutor(self.graph, planner, {
             "memory_recall": recall, "remember_explicit_fact": remember_explicit,

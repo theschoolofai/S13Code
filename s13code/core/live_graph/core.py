@@ -53,6 +53,39 @@ class GraphPatch:
     reason: str = ""
 
 
+TRANSIENT_PATTERNS = frozenset({
+    "TimeoutError", "ConnectionError", "ConnectionRefusedError",
+    "httpx.ConnectError", "httpx.ReadTimeout", "httpx.ConnectTimeout",
+    "OSError", "BrokenPipeError", "ConnectionResetError",
+    "RateLimitError", "429", "503", "502", "504",
+})
+
+PERMANENT_PATTERNS = frozenset({
+    "ValueError", "TypeError", "KeyError", "PermissionError",
+    "FileNotFoundError", "NotFoundError", "AuthenticationError",
+    "400", "401", "403", "404", "422",
+})
+
+
+@dataclass(frozen=True)
+class RetryPolicy:
+    """Classifies task failures as transient or permanent.
+
+    Transient failures (timeouts, rate limits, connection drops) are retried
+    up to ``max_retries`` times. Permanent failures (bad input, auth errors,
+    missing resources) fail immediately. Unknown errors default to transient
+    to avoid silent data loss.
+    """
+    max_retries: int = 2
+
+    def is_transient(self, error_text: str) -> bool:
+        if any(pat in error_text for pat in PERMANENT_PATTERNS):
+            return False
+        if any(pat in error_text for pat in TRANSIENT_PATTERNS):
+            return True
+        return True
+
+
 @dataclass(frozen=True)
 class Event:
     sequence: int
