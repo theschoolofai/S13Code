@@ -88,11 +88,18 @@ class LiveGraphExecutor:
     """Runs only ready independent nodes, then replans from real outcomes."""
 
     def __init__(
-        self, store: GraphStore, planner: Planner, skills: dict[str, Skill], *, max_workers: int = 3
+        self,
+        store: GraphStore,
+        planner: Planner,
+        skills: dict[str, Skill],
+        *,
+        max_workers: int = 3,
+        retry_policy: Any | None = None,
     ):
         if max_workers < 1:
             raise ValueError("max_workers must be at least one")
         self.store, self.planner, self.skills, self.max_workers = store, planner, skills, max_workers
+        self.retry_policy = retry_policy
 
     async def run(self, run_id: str, *, resume: bool = False, max_completed: int | None = None) -> RunReport:
         """Run until finished, externally waiting, or the optional test stop.
@@ -152,7 +159,20 @@ class LiveGraphExecutor:
                 # not an execution race the worker gets to win.
                 if self.store.node_state(run_id, task.id) == NodeState.CANCELLED:
                     continue
+
+                # Evaluate retry policy for failed tasks before recording terminal failure
+                if not success and self.retry_policy is not None:
+                    error_str = payload.get("error", "")
+                    current_attempt = task.metadata.get("attempt", 1)
+                    max_retries = task.metadata.get("max_retries", getattr(self.retry_policy, "max_retries", 3))
+                    if current_attempt < max_retries and self.retry_policy.is_transient(error_str):
+                        self.store.reset_task_for_retry(
+                            run_id, task.id, attempt=current_attempt + 1, reason=error_str
+                        )
+                        continue
+
                 event = self.store.record_outcome(run_id, completed_task.id, success, payload)
+
                 executed.append(completed_task.id)
                 if not self.store.is_finished(run_id):
                     await self._plan(run_id, event)

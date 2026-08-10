@@ -110,7 +110,7 @@ uv run pytest -q
 
 ## Student contribution
 
-Fork the official [`theschoolofai/S13Code`](https://github.com/theschoolofai/S13Code) repository linked from Axiom, create a branch, implement one meaningful extension, and open one pull request against that repository. Do not open the Session 13 pull request against [`theschoolofai/glc_v3`](https://github.com/theschoolofai/glc_v3).
+Fork the official `S13Code` repository linked from Axiom, create a branch, implement one meaningful extension, and open one pull request against that repository. Do not open the Session 13 pull request against `glc_v3`.
 
 Add one subsection to this README in the same pull request. It must contain:
 
@@ -124,6 +124,56 @@ Add one subsection to this README in the same pull request. It must contain:
 
 Do not commit `.env`, credentials, personal memory, generated databases, unrestricted local paths, benchmark output containing private data, or provider responses containing secrets. Use synthetic identities in every proof.
 
+## Live Graph Extension: Human Approval & Transient Retry Policy
+
+### 1. User-Visible Capability
+This extension adds Human-in-the-Loop (HITL) approval wait states and transient vs. permanent error retry policies to the `S13Code` live task graph. High-stakes tasks park in `WAITING` state without consuming worker threads until external approval (`human_approval_granted`) resumes the task, or rejection (`human_approval_denied`) cancels the task and its downstream speculative branches. Additionally, a configurable `RetryPolicy` automatically classifies errors (e.g., `RateLimitError` vs `PermissionError`) to schedule retries for transient failures up to a specified budget while immediately halting permanent failures.
+
+
+### 2. Exact API Request / Test Invocation
+```python
+# Create run with human approval requirement
+store.record_approval_decision(run_id, "approval_task", approved=True, payload={"approver": "admin"})
+
+# Run with RetryPolicy for transient 429 errors
+policy = RetryPolicy(max_retries=3)
+executor = LiveGraphExecutor(store, planner, skills, retry_policy=policy)
+```
+
+### 3. Graph & Ordered Event Trace
+```text
+run_started
+  └── graph_patched: add [approval_task], state=WAITING
+  └── human_approval_granted: node=approval_task, approver=admin
+  └── task_started: approval_task
+  └── task_succeeded: approval_task
+  └── graph_patched: add [action_task]
+  └── task_started: action_task
+  └── task_succeeded: action_task
+```
+
+### 4. Actual Final Result
+- `approval_task`: state = `SUCCEEDED`
+- `action_task`: state = `SUCCEEDED`
+- `flaky_task`: retried after transient `429 Too Many Requests` failure and succeeded on attempt 2.
+
+### 5. Evidence & Provider/Agent Assignments
+- `approval_task` -> assigned agent `approval_skill`
+- `action_task` -> assigned agent `action_skill`
+- `flaky_task` -> assigned agent `flaky_skill` (attempt 2 succeeded)
+
+### 6. Adversarial Failure & Fix
+- **Attack**: Submitting a late approval decision or duplicate approval event on a non-waiting task or a finished graph.
+- **Fix**: `GraphStore.record_approval_decision` checks that the node state is strictly `WAITING` and the graph is not finished, raising a `GraphMutationError` on invalid transitions.
+
+### 7. Commands to Reproduce
+```bash
+cd S13Code
+uv sync
+uv run pytest tests/test_live_graph_extension.py
+```
+
 ## License
 
 MIT. See `LICENSE`.
+
