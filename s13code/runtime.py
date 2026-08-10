@@ -23,6 +23,15 @@ from s13code.tools import fetch_url, sandbox_files, sandbox_path, web_search
 TextLLM = Callable[[str, str], Awaitable[dict[str, Any]]]
 
 
+def _needs_human_approval(prompt: str) -> bool:
+    """True when the user explicitly gates the request on a human decision."""
+    return bool(re.search(
+        r"\b(?:requires?|needs?|ask(?:\s+me)?\s+for)\s+human\s+approval\b|"
+        r"\bonly after (?:my |human )?approval\b",
+        prompt, re.IGNORECASE,
+    ))
+
+
 def _work_intent(prompt: str) -> tuple[str, list[TaskSpec]]:
     """Choose the first useful frontier from the non-browser skill surface.
 
@@ -31,6 +40,14 @@ def _work_intent(prompt: str) -> tuple[str, list[TaskSpec]]:
     network tools outside this registry.
     """
     lower = prompt.lower()
+    if _needs_human_approval(prompt):
+        # Park only the gate. Future work is planned after human_approval succeeds,
+        # so speculative nodes do not exist before the decision lands.
+        return "human_approval", [TaskSpec(
+            "approval", "human_approval",
+            {"prompt": prompt, "question": "Approve this request before any further work runs?"},
+            {"agent": "human_approver", "kind": "human_approval"},
+        )]
     index_directory = re.search(
         r"\bindex every\s+(\.[a-z0-9]+)\s+file\s+under\s+[`'\"]?([^\s`'\",]+)",
         prompt, re.IGNORECASE,
@@ -139,10 +156,30 @@ class S13Runtime:
             async def plan(self, graph, event):
                 if event.kind == "run_started":
                     first = list(initial_frontier)
+                    if mode == "human_approval":
+                        # Add+wait in one patch: the approval node never becomes ready.
+                        return GraphPatch(
+                            add=tuple(first),
+                            wait=tuple(task.id for task in first),
+                            reason="park until a human approves or denies the request",
+                        )
                     if explicit_memory:
                         first.append(TaskSpec("remember", "remember_explicit_fact", {"text": prompt}))
                     return GraphPatch(add=tuple(first),
                                       reason=f"first frontier selected for {mode}")
+                if mode == "human_approval" and event.node_id == "approval" and event.kind == "task_succeeded":
+                    # Only now may durable side effects and the answer exist.
+                    follow: list[TaskSpec] = []
+                    if explicit_memory:
+                        follow.append(TaskSpec("remember", "remember_explicit_fact", {"text": prompt}))
+                        return GraphPatch(
+                            add=tuple(follow),
+                            connect=(("approval", "remember"),),
+                            reason="human approved; promote the explicit fact",
+                        )
+                    return self.answer_patch(graph, reason="human approved; produce the gated answer")
+                if mode == "human_approval" and event.node_id == "remember" and event.kind == "task_succeeded":
+                    return self.answer_patch(graph, reason="approved fact is durable; answer with evidence")
                 if event.node_id == "index_file" and event.kind == "task_succeeded":
                     return GraphPatch(add=(TaskSpec("recall", "memory_recall", {"query": prompt}),),
                                       connect=(("index_file", "recall"),),
@@ -272,6 +309,10 @@ class S13Runtime:
                 elif node["skill"] == "create_reminder" and result.get("artifacts"):
                     evidence.append({"text": "Calendar reminders created: " + ", ".join(result["artifacts"]),
                                      "sources": result["artifacts"], "kind": "calendar_artifact"})
+                elif node["skill"] == "human_approval" and result.get("decision"):
+                    evidence.append({"text": f"Human decision: {result['decision']}"
+                                           + (f" ({result['comment']})" if result.get("comment") else ""),
+                                     "sources": [f"graph://{run_id}/{node_id}"], "kind": "human_approval"})
                 elif node["state"] == "failed":
                     evidence.append({"text": result.get("error", "task failed"),
                                      "sources": [f"graph://{run_id}/{node_id}"], "kind": "failure"})
@@ -401,6 +442,23 @@ class S13Runtime:
             return {**hits, "text": result.get("text", ""), "provider": result.get("provider"),
                     "model": result.get("model"), "agent": "retriever"}
 
+        async def run_human_approval(task: TaskSpec) -> dict[str, Any]:
+            """Materialise a granted decision that already landed in the journal.
+
+            Deny cancels this node before it runs. A late approve after cancel is
+            rejected by the HTTP seam, so this skill only ever records approval.
+            """
+            decision_event = None
+            for event in reversed(runtime.graph.events(run_id)):
+                if event.node_id == task.id and event.kind == "human_approval_granted":
+                    decision_event = event
+                    break
+            if decision_event is None:
+                raise RuntimeError("human_approval skill ran without a granted decision event")
+            comment = (decision_event.payload or {}).get("comment") or ""
+            return {"decision": "approved", "comment": comment,
+                    "question": task.input.get("question", ""), "agent": "human_approver"}
+
         deterministic = DeterministicPlanner()
         planner: Any = deterministic
         if os.getenv("S13_PLANNER_LLM", "0").lower() in {"1", "true", "yes"}:
@@ -410,20 +468,91 @@ class S13Runtime:
             "memory_recall": recall, "remember_explicit_fact": remember_explicit,
             "web_search": run_search, "fetch_url": run_fetch, "index_file": run_index,
             "list_directory": list_directory, "read_file": run_read_file, "create_reminder": create_reminder,
+            "human_approval": run_human_approval,
             "answer_with_evidence": answer, "researcher": run_researcher, "retriever": run_retriever, **role_workers,
         }, max_workers=int(os.getenv("S13_MAX_WORKERS", "4"))).run(run_id, resume=resume)
+        return self._run_response(run_id, report, planner)
+
+    def _run_response(self, run_id: str, report: Any, planner: Any) -> dict[str, Any]:
         snapshot = self.graph.snapshot(run_id)
         answer = snapshot.nodes.get("answer", {}).get("result", {}) or snapshot.nodes.get("formatter", {}).get("result", {})
         answer_state = snapshot.nodes.get("answer", {}).get("state") or snapshot.nodes.get("formatter", {}).get("state")
+        waiting = list(report.waiting) if getattr(report, "waiting", None) else [
+            node_id for node_id, node in snapshot.nodes.items() if node["state"] == "waiting"
+        ]
+        if waiting and not snapshot.finished:
+            status = "waiting"
+        elif answer_state == "succeeded":
+            status = "completed"
+        elif snapshot.finished and any(
+            node.get("metadata", {}).get("kind") == "human_approval" and node["state"] == "cancelled"
+            for node in snapshot.nodes.values()
+        ) and answer_state != "succeeded":
+            status = "denied"
+        else:
+            status = "failed"
         trace = {node_id: {"agent": node.get("metadata", {}).get("agent", node["skill"]), "skill": node["skill"],
                            "state": node["state"], "provider": (node.get("result") or {}).get("provider"),
                            "model": (node.get("result") or {}).get("model")}
                  for node_id, node in snapshot.nodes.items()}
-        return {"run_id": run_id, "status": "completed" if answer_state == "succeeded" else "failed",
-                "answer": answer.get("answer", ""), "provider": answer.get("provider"),
-                "model": answer.get("model"), "graph": {"finished": report.finished, "nodes": snapshot.nodes,
-                "edges": snapshot.edges}, "trace": {"planner": getattr(planner, "last_selection", {"mode": "deterministic"}),
+        denied_answer = ""
+        if status == "denied":
+            denied_answer = "Request denied by human approver; no further graph work was scheduled."
+        return {"run_id": run_id, "status": status,
+                "answer": answer.get("answer", "") if status != "denied" else denied_answer,
+                "waiting_nodes": waiting,
+                "provider": answer.get("provider"),
+                "model": answer.get("model"), "graph": {"finished": report.finished if hasattr(report, "finished") else snapshot.finished,
+                "nodes": snapshot.nodes, "edges": snapshot.edges},
+                "trace": {"planner": getattr(planner, "last_selection", {"mode": "deterministic"}),
                 "agents": trace}, "events": [event.__dict__ for event in self.graph.events(run_id)]}
+
+    async def apply_human_decision(self, *, run_id: str, node_id: str, decision: str,
+                                   comment: str | None, llm: TextLLM) -> dict[str, Any]:
+        """Resume or cancel a parked human_approval node, then continue the run."""
+        try:
+            snapshot = self.graph.snapshot(run_id)
+        except KeyError as error:
+            raise KeyError(run_id) from error
+        node = snapshot.nodes.get(node_id)
+        if node is None:
+            raise KeyError(node_id)
+        if node.get("skill") != "human_approval" and node.get("metadata", {}).get("kind") != "human_approval":
+            raise ValueError(f"node {node_id!r} is not a human-approval gate")
+        if node["state"] != "waiting":
+            raise PermissionError(f"node {node_id!r} is {node['state']}, not waiting")
+        if snapshot.finished:
+            raise PermissionError(f"run {run_id!r} is already finished")
+
+        decision = decision.lower().strip()
+        if decision not in {"approve", "deny"}:
+            raise ValueError("decision must be approve or deny")
+        payload = {"decision": decision, "comment": comment or ""}
+        if decision == "approve":
+            event = self.graph.record_external_event(run_id, "human_approval_granted", node_id, payload)
+            if self.graph.node_state(run_id, node_id) == "waiting":
+                self.graph.apply_patch(
+                    run_id,
+                    GraphPatch(resume=(node_id,), reason="human approved the parked request"),
+                    trigger_event=event.sequence,
+                )
+            return await self.run(prompt=None, scope=None, llm=llm, source_uri=None,
+                                  source_author=None, run_id=run_id, resume=True)
+
+        event = self.graph.record_external_event(run_id, "human_approval_denied", node_id, payload)
+        cancel_ids = tuple(
+            nid for nid, item in snapshot.nodes.items()
+            if item["state"] in {"pending", "waiting", "running"}
+        )
+        if self.graph.node_state(run_id, node_id) == "waiting":
+            self.graph.apply_patch(
+                run_id,
+                GraphPatch(cancel=cancel_ids, finish=True, reason="human denied; cancel parked work"),
+                trigger_event=event.sequence,
+            )
+        # Synthetic planner handle for response shape; deny never re-enters the executor.
+        return self._run_response(run_id, type("R", (), {"finished": True, "waiting": ()})(),
+                                  type("P", (), {"last_selection": {"mode": "deterministic"}})())
 
     def remember_fact(self, *, text: str, scope: MemoryScope, source_uri: str, source_author: str,
                       principal: Principal, supersedes_id: str | None = None) -> dict[str, Any]:
