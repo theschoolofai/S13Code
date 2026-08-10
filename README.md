@@ -148,19 +148,26 @@ curl -s http://127.0.0.1:8113/v1/agent/runs/<run-id>/approvals/approval \
 
 **Evidence / assignments.** `trace.agents.approval.agent=human_approver`, `remember` / `answer` local skills; answer provider `gemini_1` / model `gemini-2.5-flash`. Evidence includes the human decision plus the promoted fact.
 
-**Adversarial failure and fix.** After `decision=deny`, a late `decision=approve` returns HTTP `409` (`node 'approval' is cancelled, not waiting`). The cancelled gate is not resumed; `remember`/`answer` never appear. Covered by `tests/test_human_approval.py::test_adversarial_approve_after_deny_is_rejected`.
+**Adversarial failure before the fix / same attack after.**
+
+- **Before (Part 1 floor / no approval gate):** a remember prompt scheduled `remember`/`answer` immediately with no waiting node, so durable side effects ran without a human decision. There was also no terminal cancel path: a late second decision had nothing to reject against.
+- **Attack after deny:** `POST .../approvals/approval` with `{"decision":"deny"}`, then the same URL with `{"decision":"approve","comment":"too-late"}`.
+- **After this change:** deny finishes the run (`status=denied`, `approval` cancelled, no `remember`/`answer`). The late approve returns HTTP `409` with `node 'approval' is cancelled, not waiting` (live proof `04_late_approve.json`). The cancelled gate is not resumed. Covered by `tests/test_human_approval.py::test_adversarial_approve_after_deny_is_rejected`.
 
 **Reproduce from a fresh checkout.**
 
 ```bash
 uv sync
 uv run ruff check .
+uv run pytest -q
+# focused approval proof:
 uv run pytest -q tests/test_human_approval.py
 
 # Live path (glc_v3 on :8111):
 uv run s13code serve
-# then the two curl requests above (park → approve). For deny + late-approve 409:
-# POST .../approvals/approval {"decision":"deny"} then the same URL with approve.
+# park → approve (happy path), or park → deny → late approve (expects HTTP 409):
+# POST .../approvals/approval {"decision":"deny"}
+# POST .../approvals/approval {"decision":"approve","comment":"too-late"}
 ```
 
 ## License
