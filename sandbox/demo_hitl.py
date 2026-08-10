@@ -1,14 +1,12 @@
 """Interactive Demonstration of Human-in-the-Loop (HITL) Approval in S13Code Live Graph."""
 
 import asyncio
-import os
 from pathlib import Path
 
 from s13code.core.live_graph import (
     GraphPatch,
     GraphStore,
     LiveGraphExecutor,
-    NodeState,
     TaskSpec,
 )
 

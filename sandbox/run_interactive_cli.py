@@ -1,7 +1,6 @@
 """Interactive Terminal Menu to execute and inspect S13Code Live Graph Workflows."""
 
 import asyncio
-import sys
 from pathlib import Path
 
 from s13code.core.live_graph import (
@@ -11,7 +10,6 @@ from s13code.core.live_graph import (
     GraphSnapshot,
     GraphStore,
     LiveGraphExecutor,
-    NodeState,
     RetryPolicy,
     TaskSpec,
 )

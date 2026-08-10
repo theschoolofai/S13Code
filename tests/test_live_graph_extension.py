@@ -155,7 +155,7 @@ async def test_permanent_error_no_retry(tmp_path):
     policy = RetryPolicy(max_retries=3)
     executor = LiveGraphExecutor(store, planner, skills, retry_policy=policy)
 
-    report = await executor.run("run_004")
+    await executor.run("run_004")
     assert attempts == 1
     assert store.node_state("run_004", "perm_task") == NodeState.FAILED
 
