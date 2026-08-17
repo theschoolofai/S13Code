@@ -75,7 +75,14 @@ _PERMANENT_HINT = re.compile(
     r"|permission denied|invalid|malformed|unsupported|not permitted)\b",
     re.IGNORECASE,
 )
-_HTTP_STATUS = re.compile(r"\b(?:status(?:\s*code)?\s*[:=]?\s*|HTTP\s+|')(\d{3})\b")
+# Reads the status out of the shapes libraries actually produce, e.g. httpx's
+# ``Server error '503 Service Unavailable' for url ...`` and ``HTTP 429``.
+# The leading context is required: a bare three-digit run inside a URL path is
+# not a status, which is what stops ``/503-service-unavailable`` in an attacker
+# controlled URL from re-classifying a 404.
+_HTTP_STATUS = re.compile(
+    r"(?:status(?:\s*code)?\s*[:=]?\s*|\bHTTP[/ ]\S*?\s*|['\"(]"
+    r"|\A[A-Za-z_][A-Za-z0-9_.]*:\s+)(\d{3})\b", re.IGNORECASE)
 
 # 408 request timeout, 425 too early, 429 too many requests, plus 5xx.
 _TRANSIENT_STATUS = frozenset({408, 425, 429, 500, 502, 503, 504, 507, 509, 598, 599})

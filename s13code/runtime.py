@@ -350,7 +350,22 @@ class S13Runtime:
                                    if (node.get("metadata") or {}).get("retry_of")}
             for node_id, node in snapshot.nodes.items():
                 result = node.get("result") or {}
-                if node["skill"] == "fetch_url" and result.get("text"):
+                # Failure is checked first. When it sat at the end of this
+                # chain an earlier skill arm claimed the node and produced no
+                # evidence at all, so a run whose every researcher failed
+                # answered "no authorized memory matched" instead of saying
+                # that the research had failed.
+                if node["state"] == "failed":
+                    if node_id in superseded_attempts:
+                        continue
+                    metadata = node.get("metadata") or {}
+                    attempts = int(metadata.get("retry_attempt", 1))
+                    detail = result.get("error", "task failed")
+                    if attempts > 1:
+                        detail = f"{detail} (failed on all {attempts} attempts)"
+                    evidence.append({"text": f"The {node['skill']} step failed: {detail}",
+                                     "sources": [f"graph://{run_id}/{node_id}"], "kind": "failure"})
+                elif node["skill"] == "fetch_url" and result.get("text"):
                     evidence.append({"text": result["text"][:12_000], "sources": [result["url"]], "kind": "web_page"})
                 elif node["skill"] == "web_search":
                     for hit in result.get("hits", []):
@@ -368,14 +383,6 @@ class S13Runtime:
                 elif node["skill"] == "create_reminder" and result.get("artifacts"):
                     evidence.append({"text": "Calendar reminders created: " + ", ".join(result["artifacts"]),
                                      "sources": result["artifacts"], "kind": "calendar_artifact"})
-                elif node["state"] == "failed" and node_id not in superseded_attempts:
-                    metadata = node.get("metadata") or {}
-                    attempts = int(metadata.get("retry_attempt", 1))
-                    detail = result.get("error", "task failed")
-                    if attempts > 1:
-                        detail = f"{detail} (failed on all {attempts} attempts)"
-                    evidence.append({"text": detail, "sources": [f"graph://{run_id}/{node_id}"],
-                                     "kind": "failure"})
             # Keep the prompt bounded without hiding which source supplied a claim.
             bounded, used = [], 0
             for item in evidence:

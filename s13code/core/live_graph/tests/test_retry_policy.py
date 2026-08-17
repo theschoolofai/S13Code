@@ -75,6 +75,11 @@ def test_http_status_outranks_the_transport_class_that_carried_it():
                             "'https://example.test/x'").failure_class is FailureClass.PERMANENT
     assert classify_failure("HTTPStatusError: Server error '503 Service Unavailable' for url "
                             "'https://example.test/x'").failure_class is FailureClass.TRANSIENT
+    # ProxyError is a transport type, but a proxy that answers 403 will answer
+    # 403 again. The status wins over the class that delivered it.
+    forbidden = classify_failure("ProxyError: 403 Forbidden")
+    assert forbidden.failure_class is FailureClass.PERMANENT
+    assert "403" in forbidden.basis
 
 
 def test_unrecognised_failures_default_to_permanent():
