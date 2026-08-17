@@ -8,6 +8,7 @@ from pathlib import Path
 from typing import Any
 
 from .core import Event, GraphPatch, GraphSnapshot, NodeState, TaskSpec
+from .retry import retry_node_id
 
 
 class GraphMutationError(ValueError):
@@ -17,7 +18,13 @@ class GraphMutationError(ValueError):
 class GraphStore:
     """Durable graph storage. A patch and its journal entry commit together."""
 
-    def __init__(self, path: str | Path):
+    def __init__(self, path: str | Path, *, max_attempts: int = 3):
+        # A hard ceiling on attempts belongs in the mechanism, not only in the
+        # planner: an LLM planner that proposes a retry every time it sees a
+        # failure must not be able to spend an unbounded budget.
+        if max_attempts < 1:
+            raise ValueError("max_attempts must be at least one")
+        self.max_attempts = max_attempts
         self.path = str(path)
         # FastAPI's test/client boundary (and a local server's worker thread)
         # may resume a durable run from a different thread than construction.
@@ -145,7 +152,11 @@ class GraphStore:
             add_ids = [task.id for task in patch.add]
             if len(add_ids) != len(set(add_ids)) or ids.intersection(add_ids):
                 raise GraphMutationError("patch adds duplicate task id")
-            all_ids = ids.union(add_ids)
+            retry_plan = self._plan_retries(existing, patch)
+            retry_ids = [spec.id for spec, _, _ in retry_plan]
+            if set(retry_ids) & (ids | set(add_ids)) or len(retry_ids) != len(set(retry_ids)):
+                raise GraphMutationError("retry would reuse an existing task id")
+            all_ids = ids.union(add_ids, retry_ids)
             for parent, child in patch.connect:
                 if parent not in all_ids or child not in all_ids:
                     raise GraphMutationError(f"edge {parent}->{child} references unknown task")
@@ -168,6 +179,8 @@ class GraphStore:
             for task in patch.add:
                 self.db.execute("INSERT INTO nodes VALUES (?, ?, ?, ?, ?, ?, NULL)",
                                 (run_id, task.id, task.skill, json.dumps(task.input), json.dumps(task.metadata), NodeState.PENDING))
+            for spec, request, attempt in retry_plan:
+                self._insert_retry(run_id, spec, request, attempt)
             for parent, child in patch.connect:
                 self.db.execute("INSERT OR IGNORE INTO edges VALUES (?, ?, ?)", (run_id, parent, child))
             # Detect cycles after adding all edges, while the transaction can still roll back.
@@ -196,14 +209,91 @@ class GraphStore:
                     self._event(run_id, "task_cancelled", leftover["id"],
                                 {"reason": "graph finished", "was_running": leftover["state"] == NodeState.RUNNING})
                 self.db.execute("UPDATE runs SET finished=1 WHERE id=?", (run_id,))
-            self._event(run_id, "graph_patched", None, {"trigger_event": trigger_event, "reason": patch.reason,
-                        "add": add_ids, "connect": list(patch.connect), "cancel": list(patch.cancel),
-                        "wait": list(patch.wait), "resume": list(patch.resume), "finish": patch.finish})
+            summary = {"trigger_event": trigger_event, "reason": patch.reason,
+                       "add": add_ids, "connect": list(patch.connect), "cancel": list(patch.cancel),
+                       "wait": list(patch.wait), "resume": list(patch.resume),
+                       "retry": retry_ids, "finish": patch.finish}
+            self._event(run_id, "graph_patched", None, summary)
             self.db.execute("INSERT INTO patches(run_id, trigger_event, patch_json) VALUES (?, ?, ?)",
-                            (run_id, trigger_event, json.dumps({"reason": patch.reason, "add": add_ids,
-                                "connect": list(patch.connect), "cancel": list(patch.cancel),
-                                "wait": list(patch.wait), "resume": list(patch.resume), "finish": patch.finish})))
+                            (run_id, trigger_event, json.dumps({key: value for key, value in summary.items()
+                                                                if key != "trigger_event"})))
             return True
+
+    # -- retry mechanism ---------------------------------------------------
+    #
+    # A retry is a *new node*, never an edited one. The failed attempt keeps
+    # its FAILED state and its recorded error, and the journal keeps the whole
+    # lineage. The new node inherits the failed node's edges so it occupies
+    # exactly the same position in the dependency order: it cannot run before
+    # the inputs the original needed, and whatever waited on the original now
+    # waits on the attempt that might actually succeed.
+
+    def _attempt_number(self, nodes: dict[str, dict[str, Any]], node_id: str) -> int:
+        return int(nodes[node_id]["metadata"].get("retry_attempt", 1))
+
+    def _root_of(self, nodes: dict[str, dict[str, Any]], node_id: str) -> str:
+        return str(nodes[node_id]["metadata"].get("retry_root") or node_id)
+
+    def _plan_retries(self, existing: GraphSnapshot, patch: GraphPatch
+                      ) -> list[tuple[TaskSpec, Any, int]]:
+        """Validate every retry request and build the node it would create."""
+        planned: list[tuple[TaskSpec, Any, int]] = []
+        seen: set[str] = set()
+        # Which nodes already have a successor attempt. A failed node may be
+        # retried at most once; without that, a replayed or duplicated planner
+        # decision fans one failure out into several concurrent attempts of
+        # the same work, which is the exact bug the journal is meant to prevent.
+        already_retried = {str(node["metadata"]["retry_of"]) for node in existing.nodes.values()
+                           if node["metadata"].get("retry_of")}
+        for request in patch.retry:
+            node = existing.nodes.get(request.node_id)
+            if node is None:
+                raise GraphMutationError(f"patch retries unknown task {request.node_id}")
+            if node["state"] != NodeState.FAILED:
+                raise GraphMutationError(
+                    f"can only retry a failed task {request.node_id}, got {node['state']}")
+            if request.node_id in already_retried or request.node_id in seen:
+                raise GraphMutationError(f"task {request.node_id} has already been retried")
+            root = self._root_of(existing.nodes, request.node_id)
+            attempt = self._attempt_number(existing.nodes, request.node_id) + 1
+            if attempt > self.max_attempts:
+                raise GraphMutationError(
+                    f"task {root} exhausted its {self.max_attempts} attempts")
+            seen.add(request.node_id)
+            metadata = {**node["metadata"], "retry_of": request.node_id, "retry_root": root,
+                        "retry_attempt": attempt, "retry_reason": request.reason,
+                        "retry_delay_seconds": max(0.0, float(request.delay_seconds))}
+            planned.append((TaskSpec(retry_node_id(root, attempt), node["skill"],
+                                     dict(node["input"]), metadata), request, attempt))
+        return planned
+
+    def _insert_retry(self, run_id: str, spec: TaskSpec, request: Any, attempt: int) -> None:
+        self.db.execute("INSERT INTO nodes VALUES (?, ?, ?, ?, ?, ?, NULL)",
+                        (run_id, spec.id, spec.skill, json.dumps(spec.input),
+                         json.dumps(spec.metadata), NodeState.PENDING))
+        # Inherit both directions: parents so the attempt still cannot start
+        # before its inputs, children so nothing downstream is left waiting on
+        # a node that will never succeed.
+        parents = [row["parent_id"] for row in self.db.execute(
+            "SELECT parent_id FROM edges WHERE run_id=? AND child_id=? ORDER BY parent_id",
+            (run_id, request.node_id))]
+        children = [row["child_id"] for row in self.db.execute(
+            "SELECT child_id FROM edges WHERE run_id=? AND parent_id=? ORDER BY child_id",
+            (run_id, request.node_id))]
+        for parent in parents:
+            self.db.execute("INSERT OR IGNORE INTO edges VALUES (?, ?, ?)", (run_id, parent, spec.id))
+        for child in children:
+            self.db.execute("INSERT OR IGNORE INTO edges VALUES (?, ?, ?)", (run_id, spec.id, child))
+            # The failed attempt must stop gating its children, or the child
+            # stays unreachable forever: `ready()` requires every parent to
+            # have succeeded, and a FAILED parent never will.
+            self.db.execute("DELETE FROM edges WHERE run_id=? AND parent_id=? AND child_id=?",
+                            (run_id, request.node_id, child))
+        self._event(run_id, "task_retry_scheduled", spec.id, {
+            "retry_of": request.node_id, "retry_root": spec.metadata["retry_root"], "attempt": attempt,
+            "max_attempts": self.max_attempts, "delay_seconds": spec.metadata["retry_delay_seconds"],
+            "reason": request.reason, "inherited_parents": parents, "adopted_children": children,
+        })
 
     def is_finished(self, run_id: str) -> bool:
         row = self.db.execute("SELECT finished FROM runs WHERE id=?", (run_id,)).fetchone()

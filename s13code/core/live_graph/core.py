@@ -13,6 +13,8 @@ from dataclasses import dataclass, field
 from enum import StrEnum
 from typing import TYPE_CHECKING, Any, Awaitable, Callable, Protocol
 
+from .retry import RetryRequest
+
 if TYPE_CHECKING:
     from .store import GraphStore
 
@@ -42,6 +44,11 @@ class GraphPatch:
 
     ``connect`` uses ``(parent, child)`` pairs. A waited node can be made
     runnable later with ``resume``; it is never silently retried.
+
+    ``retry`` is the explicit alternative to that silence. It re-attempts a
+    *failed* node as a brand-new node, so the failed attempt keeps its state,
+    its result and its place in the journal. Nothing here re-runs a node in
+    place: an attempt is a fact, and facts are not edited.
     """
 
     add: tuple[TaskSpec, ...] = ()
@@ -49,6 +56,7 @@ class GraphPatch:
     cancel: tuple[str, ...] = ()
     wait: tuple[str, ...] = ()
     resume: tuple[str, ...] = ()
+    retry: tuple[RetryRequest, ...] = ()
     finish: bool = False
     reason: str = ""
 
@@ -82,6 +90,9 @@ class RunReport:
     finished: bool
     executed: tuple[str, ...]
     waiting: tuple[str, ...]
+    # Nodes created as another attempt at a failed node, oldest first. Empty on
+    # a clean run, which is what makes a non-empty value worth reading.
+    retried: tuple[str, ...] = ()
 
 
 class LiveGraphExecutor:
@@ -172,8 +183,18 @@ class LiveGraphExecutor:
         worker = self.skills.get(task.skill)
         if worker is None:
             return task, False, {"error": f"unknown skill: {task.skill}"}
+        # Backoff is durable node state, not a scheduler-side timer, so a
+        # process that restarts mid-wait still honours it. Sleeping inside the
+        # worker slot also keeps a backing-off retry cancellable: the graph can
+        # still cancel it, and `asyncio.CancelledError` lands here as it would
+        # for any other in-flight task.
+        delay = float(task.metadata.get("retry_delay_seconds") or 0.0)
         try:
+            if delay > 0:
+                await asyncio.sleep(delay)
             return task, True, await worker(task)
+        except asyncio.CancelledError:
+            raise
         except Exception as exc:  # worker failures become planner-visible events
             return task, False, {"error": f"{type(exc).__name__}: {exc}"}
 
@@ -210,4 +231,6 @@ class LiveGraphExecutor:
     def _report(self, run_id: str, executed: list[str]) -> RunReport:
         snapshot = self.store.snapshot(run_id)
         waiting = tuple(nid for nid, node in snapshot.nodes.items() if node["state"] == NodeState.WAITING)
-        return RunReport(run_id, snapshot.finished, tuple(executed), waiting)
+        retried = tuple(nid for nid, node in sorted(snapshot.nodes.items())
+                        if node.get("metadata", {}).get("retry_of"))
+        return RunReport(run_id, snapshot.finished, tuple(executed), waiting, retried)

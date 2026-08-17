@@ -6,11 +6,21 @@ from .core import (
     GraphSnapshot,
     LiveGraphExecutor,
     NodeState,
+    RunReport,
     TaskSpec,
 )
-from .store import GraphStore
+from .retry import (
+    FailureClass,
+    FailureVerdict,
+    RetryPolicy,
+    RetryRequest,
+    classify_failure,
+    retry_node_id,
+)
+from .store import GraphMutationError, GraphStore
 
 __all__ = [
-    "Event", "GraphPatch", "GraphSnapshot", "GraphStore",
-    "LiveGraphExecutor", "NodeState", "TaskSpec",
+    "Event", "FailureClass", "FailureVerdict", "GraphMutationError", "GraphPatch",
+    "GraphSnapshot", "GraphStore", "LiveGraphExecutor", "NodeState", "RetryPolicy",
+    "RetryRequest", "RunReport", "TaskSpec", "classify_failure", "retry_node_id",
 ]
