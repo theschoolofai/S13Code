@@ -25,6 +25,7 @@ from s13code.core.live_graph import (
     TaskSpec,
     classify_failure,
 )
+from s13code.core.memory.embeddings import DeterministicEmbedder
 
 # The pre-fix implementation: look for retry-ish words anywhere in the message.
 _NAIVE_TRANSIENT = re.compile(
@@ -261,6 +262,12 @@ def test_an_exhausted_research_branch_answers_instead_of_returning_nothing(app_c
     and `answer: ''` - `ready()` never releases a child whose parent failed, so
     the executor simply ran out of work.
     """
+    # Every memory write in this run - the inbound prompt, the answer episode -
+    # embeds its text. The default embedder calls a live Ollama; swap in the
+    # deterministic one so this test needs no local model server, exactly like
+    # every other app_client test in this suite.
+    app_client.app.state.s13_runtime.memory.embedder = DeterministicEmbedder(256)
+
     async def fake_gateway(_app, prompt: str, _system: str):
         assert "Authorized memory evidence" in prompt
         return {"text": "I could not fetch the page: the connection timed out on every attempt.",
