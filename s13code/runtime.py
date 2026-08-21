@@ -14,7 +14,15 @@ from datetime import datetime, timedelta
 from pathlib import Path
 from typing import Any
 
-from s13code.core.live_graph import GraphPatch, GraphStore, LiveGraphExecutor, TaskSpec
+from s13code.core.live_graph import (
+    GraphPatch,
+    GraphStore,
+    LiveGraphExecutor,
+    RetryPolicy,
+    RetryRequest,
+    TaskSpec,
+    classify_failure,
+)
 from s13code.core.memory import MemoryKind, MemoryRecord, MemoryScope, MemoryStore, Principal, SourceRef
 from s13code.core.memory.embeddings import OllamaNomicEmbedder
 from s13code.planner import ConstrainedGraphPatchPlanner
@@ -79,6 +87,22 @@ def _work_intent(prompt: str) -> tuple[str, list[TaskSpec]]:
     return "memory", [TaskSpec("recall", "memory_recall", {"query": prompt})]
 
 
+_TERMINAL_UNSUCCESSFUL = {"failed", "cancelled"}
+
+
+def _can_still_run(graph, node_id: str) -> bool:
+    """True while every parent of ``node_id`` could still succeed.
+
+    ``GraphStore.ready`` releases a node only when *all* of its parents have
+    succeeded, so one failed or cancelled parent makes a pending child
+    permanently unreachable. The planner needs to see that as a decision point
+    rather than leaving the node to sit in the graph forever.
+    """
+    parents = [parent for parent, child in graph.edges if child == node_id]
+    return all(graph.nodes[parent]["state"] not in _TERMINAL_UNSUCCESSFUL
+               for parent in parents if parent in graph.nodes)
+
+
 class S13Runtime:
     """Owns the persistent stores and runs one user request through the graph."""
 
@@ -90,7 +114,11 @@ class S13Runtime:
         self.root = root or Path(os.getenv("S13_DATA_DIR", str(Path.home() / ".s13code")))
         self.root.mkdir(parents=True, exist_ok=True)
         self.memory = MemoryStore(self.root / "memory.sqlite", embedder=OllamaNomicEmbedder())
-        self.graph = GraphStore(self.root / "graph.sqlite")
+        self.retry_policy = RetryPolicy(
+            max_attempts=int(os.getenv("S13_RETRY_MAX_ATTEMPTS", "3")),
+            base_delay_seconds=float(os.getenv("S13_RETRY_BASE_DELAY", "0.05")),
+        )
+        self.graph = GraphStore(self.root / "graph.sqlite", max_attempts=self.retry_policy.max_attempts)
 
     def close(self) -> None:
         self.memory.close()
@@ -121,6 +149,7 @@ class S13Runtime:
         user_source = SourceRef(source_uri, source_author, excerpt=prompt)
 
         runtime = self
+        retry_policy = self.retry_policy
         mode, initial_frontier = _work_intent(prompt)
         explicit_memory = bool(re.search(
             r"\b(remember|save (?:this|that)|keep (?:this|that) in mind|correction:)\b", prompt, re.IGNORECASE
@@ -133,74 +162,126 @@ class S13Runtime:
                     return GraphPatch()
                 parents = tuple(node_id for node_id, node in graph.nodes.items()
                                 if node_id != "answer" and node["state"] == "succeeded")
+                # Anything still pending can no longer become ready once the
+                # answer is the last outstanding work: its own parents already
+                # reached a terminal non-success. Cancel it explicitly rather
+                # than leaving a node the executor will silently step over.
+                stranded = tuple(node_id for node_id, node in graph.nodes.items()
+                                 if node_id != "answer" and node["state"] == "pending"
+                                 and not _can_still_run(graph, node_id))
                 return GraphPatch(add=(TaskSpec("answer", "answer_with_evidence", {"query": prompt}),),
-                                  connect=tuple((parent, "answer") for parent in parents), reason=reason)
+                                  connect=tuple((parent, "answer") for parent in parents),
+                                  cancel=stranded, reason=reason)
+
+            @staticmethod
+            def retry_patch(graph, event) -> GraphPatch | None:
+                """Decide whether a failure is worth attempting again.
+
+                Classification is the policy; ``GraphStore`` supplies the
+                mechanism and independently enforces the attempt ceiling.
+                """
+                node = graph.nodes.get(event.node_id)
+                if node is None or node["metadata"].get("no_retry"):
+                    return None
+                verdict = classify_failure(str(event.payload.get("error", "")))
+                attempt = int(node["metadata"].get("retry_attempt", 1))
+                if not verdict.retryable or not retry_policy.may_retry(attempt):
+                    return None
+                return GraphPatch(
+                    retry=(RetryRequest(event.node_id, reason=verdict.basis,
+                                        delay_seconds=retry_policy.delay_for(attempt)),),
+                    reason=f"{event.node_id} failed transiently ({verdict.basis}); "
+                           f"attempt {attempt + 1} of {retry_policy.max_attempts}",
+                )
 
             async def plan(self, graph, event):
+                # Retry is evaluated before every frontier rule below. A
+                # transiently failed node has not finished being work yet, so
+                # no downstream stage should be planned around its absence.
+                if event.kind == "task_failed" and event.node_id and event.node_id != "answer":
+                    retry = self.retry_patch(graph, event)
+                    if retry is not None:
+                        return retry
+                # A retry attempt carries a new node id. Every rule below is
+                # written against the *lineage* the user's request produced,
+                # while edges are drawn from the attempt that actually ran.
+                node = graph.nodes.get(event.node_id) or {}
+                lineage = str((node.get("metadata") or {}).get("retry_root") or event.node_id or "")
+                source = event.node_id
                 if event.kind == "run_started":
                     first = list(initial_frontier)
                     if explicit_memory:
                         first.append(TaskSpec("remember", "remember_explicit_fact", {"text": prompt}))
                     return GraphPatch(add=tuple(first),
                                       reason=f"first frontier selected for {mode}")
-                if event.node_id == "index_file" and event.kind == "task_succeeded":
+                if lineage == "index_file" and event.kind == "task_succeeded":
                     return GraphPatch(add=(TaskSpec("recall", "memory_recall", {"query": prompt}),),
-                                      connect=(("index_file", "recall"),),
+                                      connect=((source, "recall"),),
                                       reason="file is indexed; retrieval can now inspect it")
-                if mode == "birthday_reminder" and event.node_id == "remember" and event.kind == "task_succeeded":
+                if mode == "birthday_reminder" and lineage == "remember" and event.kind == "task_succeeded":
                     return GraphPatch(add=(TaskSpec("reminder", "create_reminder", {"prompt": prompt}, {"agent": "calendar_writer"}),),
-                                      connect=(("remember", "reminder"),), reason="explicit fact is durable; create calendar artifacts")
-                if mode == "birthday_reminder" and event.node_id == "reminder":
+                                      connect=((source, "reminder"),), reason="explicit fact is durable; create calendar artifacts")
+                if mode == "birthday_reminder" and lineage == "reminder":
                     return self.answer_patch(graph, reason="calendar reminder artifacts are ready")
-                if mode == "birthday_reminder" and event.node_id == "recall":
+                if mode == "birthday_reminder" and lineage == "recall":
                     return GraphPatch()
-                if mode == "read_file" and event.node_id == "read_file":
+                if mode == "read_file" and lineage == "read_file":
                     return self.answer_patch(graph, reason="safe sandbox read reached a terminal outcome")
-                if mode == "index_directory" and event.node_id == "list_directory" and event.kind == "task_succeeded":
+                if mode == "index_directory" and lineage == "list_directory" and event.kind == "task_succeeded":
                     paths = event.payload.get("paths", [])
                     if not paths:
                         return self.answer_patch(graph, reason="the directory contained no matching files")
                     tasks = tuple(TaskSpec(f"index_{i + 1}", "index_file", {"path": path})
                                   for i, path in enumerate(paths))
                     return GraphPatch(add=tasks,
-                                      connect=tuple(("list_directory", task.id) for task in tasks),
+                                      connect=tuple((source, task.id) for task in tasks),
                                       reason="directory outcome discovered concrete files; index them in parallel")
-                if mode == "index_directory" and event.node_id and event.node_id.startswith("index_"):
+                if mode == "index_directory" and lineage.startswith("index_"):
                     work = [node for node_id, node in graph.nodes.items() if node_id.startswith("index_")]
                     if work and all(node["state"] in {"succeeded", "failed", "cancelled"} for node in work):
                         return self.answer_patch(graph, reason="all discovered documents reached a terminal state")
-                if mode == "search_fetch" and event.node_id == "search" and event.kind == "task_succeeded":
+                if mode == "search_fetch" and lineage == "search" and event.kind == "task_succeeded":
                     hits = event.payload.get("hits", [])[:3]
                     if not hits:
                         return self.answer_patch(graph, reason="search returned no URLs; explain the failure")
                     tasks = tuple(TaskSpec(f"fetch_{i + 1}", "fetch_url", {"url": hit["url"]})
                                   for i, hit in enumerate(hits) if hit.get("url"))
-                    return GraphPatch(add=tasks, connect=tuple(("search", task.id) for task in tasks),
+                    return GraphPatch(add=tasks, connect=tuple((source, task.id) for task in tasks),
                                       reason="search outcome discovered concrete pages; fetch them in parallel")
-                if event.node_id == "recall":
+                if lineage == "recall":
                     if mode == "index_file" and "distill" not in graph.nodes:
                         return GraphPatch(add=(TaskSpec("distill", "distiller", {"query": prompt}, {"agent": "paper_distiller"}),),
-                                          connect=(("recall", "distill"),),
+                                          connect=((source, "distill"),),
                                           reason="retrieved paper evidence is ready for extraction")
                     return self.answer_patch(graph, reason="authorized retrieval completed")
-                if event.node_id == "distill" and mode != "structured_population":
+                if lineage == "distill" and mode != "structured_population":
                     return self.answer_patch(graph, reason="specialist synthesis completed")
-                if event.node_id and event.node_id.startswith(("fetch_", "search_")):
+                if lineage.startswith(("fetch_", "search_")):
                     work = [node for node_id, node in graph.nodes.items()
                             if node_id.startswith(("fetch_", "search_"))]
                     if work and all(node["state"] in {"succeeded", "failed", "cancelled"} for node in work):
                         if mode in {"fetch", "search_fetch", "parallel_search", "structured_population"} and "distill" not in graph.nodes:
-                            parents = tuple(node_id for node_id in graph.nodes if node_id.startswith("search_"))
+                            # Only *succeeded* research may parent the distiller.
+                            # Connecting it to a failed node made `distill`
+                            # permanently unready and the run returned an empty
+                            # answer; with every attempt spent there is nothing
+                            # to distil, so explain the failure instead.
+                            parents = tuple(node_id for node_id in graph.nodes if node_id.startswith("search_")
+                                            and graph.nodes[node_id]["state"] == "succeeded")
                             if not parents:
-                                parents = tuple(node_id for node_id in graph.nodes if node_id.startswith("fetch_"))
-                            return GraphPatch(add=(TaskSpec("distill", "distiller", {"query": prompt}, {"agent": "distiller"}),),
-                                              connect=tuple((parent, "distill") for parent in parents),
-                                              reason="research evidence landed; specialist synthesis can begin")
+                                parents = tuple(node_id for node_id in graph.nodes if node_id.startswith("fetch_")
+                                                and graph.nodes[node_id]["state"] == "succeeded")
+                            if parents:
+                                return GraphPatch(add=(TaskSpec("distill", "distiller", {"query": prompt}, {"agent": "distiller"}),),
+                                                  connect=tuple((parent, "distill") for parent in parents),
+                                                  reason="research evidence landed; specialist synthesis can begin")
+                            return self.answer_patch(
+                                graph, reason="every research attempt failed; report the failure rather than stalling")
                         return self.answer_patch(graph, reason="the current research frontier has landed")
-                if mode == "structured_population" and event.node_id == "distill":
+                if mode == "structured_population" and lineage == "distill":
                     return GraphPatch(add=(TaskSpec("validate", "coder_validator", {"query": prompt}, {"agent": "structured_validator"}),),
-                                      connect=(("distill", "validate"),), reason="validate city structure before answering")
-                if mode == "structured_population" and event.node_id == "validate":
+                                      connect=((source, "validate"),), reason="validate city structure before answering")
+                if mode == "structured_population" and lineage == "validate":
                     return self.answer_patch(graph, reason="structured population fields validated")
                 if event.kind == "task_failed" and event.node_id != "answer":
                     work = [node for node_id, node in graph.nodes.items() if node_id != "answer"]
@@ -244,17 +325,47 @@ class S13Runtime:
             return {"hits": [{"id": hit.id, "kind": hit.kind.value, "text": hit.text,
                                "sources": [source.uri for source in hit.sources]} for hit in hits]}
 
+        def _lineage_result(snapshot, root: str) -> dict[str, Any]:
+            """The successful result for a lineage, whichever attempt produced it."""
+            for node_id, node in sorted(snapshot.nodes.items()):
+                metadata = node.get("metadata") or {}
+                if (node_id == root or metadata.get("retry_root") == root) \
+                        and node["state"] == "succeeded" and node.get("result"):
+                    return node["result"]
+            return {}
+
         async def answer(_: TaskSpec) -> dict[str, Any]:
             snapshot = runtime.graph.snapshot(run_id)
             evidence: list[dict[str, Any]] = []
-            recall_result = snapshot.nodes.get("recall", {}).get("result") or {}
+            recall_result = _lineage_result(snapshot, "recall")
             evidence.extend(recall_result.get("hits", []))
-            remembered = snapshot.nodes.get("remember", {}).get("result", {}).get("fact")
+            remembered = _lineage_result(snapshot, "remember").get("fact")
             if remembered:
                 evidence = [remembered, *evidence]
+            # A retried lineage would otherwise contribute the same error once
+            # per attempt. Report only the last attempt, and say how many there
+            # were, so the answer never hides that the work was re-tried.
+            superseded_attempts = {str((node.get("metadata") or {}).get("retry_of"))
+                                   for node in snapshot.nodes.values()
+                                   if (node.get("metadata") or {}).get("retry_of")}
             for node_id, node in snapshot.nodes.items():
                 result = node.get("result") or {}
-                if node["skill"] == "fetch_url" and result.get("text"):
+                # Failure is checked first. When it sat at the end of this
+                # chain an earlier skill arm claimed the node and produced no
+                # evidence at all, so a run whose every researcher failed
+                # answered "no authorized memory matched" instead of saying
+                # that the research had failed.
+                if node["state"] == "failed":
+                    if node_id in superseded_attempts:
+                        continue
+                    metadata = node.get("metadata") or {}
+                    attempts = int(metadata.get("retry_attempt", 1))
+                    detail = result.get("error", "task failed")
+                    if attempts > 1:
+                        detail = f"{detail} (failed on all {attempts} attempts)"
+                    evidence.append({"text": f"The {node['skill']} step failed: {detail}",
+                                     "sources": [f"graph://{run_id}/{node_id}"], "kind": "failure"})
+                elif node["skill"] == "fetch_url" and result.get("text"):
                     evidence.append({"text": result["text"][:12_000], "sources": [result["url"]], "kind": "web_page"})
                 elif node["skill"] == "web_search":
                     for hit in result.get("hits", []):
@@ -272,9 +383,6 @@ class S13Runtime:
                 elif node["skill"] == "create_reminder" and result.get("artifacts"):
                     evidence.append({"text": "Calendar reminders created: " + ", ".join(result["artifacts"]),
                                      "sources": result["artifacts"], "kind": "calendar_artifact"})
-                elif node["state"] == "failed":
-                    evidence.append({"text": result.get("error", "task failed"),
-                                     "sources": [f"graph://{run_id}/{node_id}"], "kind": "failure"})
             # Keep the prompt bounded without hiding which source supplied a claim.
             bounded, used = [], 0
             for item in evidence:
