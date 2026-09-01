@@ -5,7 +5,8 @@ import re
 import sqlite3
 import hashlib
 from pathlib import Path
-from typing import Iterable, TYPE_CHECKING
+from typing import Any, Iterable, TYPE_CHECKING
+from urllib.parse import urlparse
 
 from .embeddings import DeterministicEmbedder, Embedder, cosine
 from .models import MemoryKind, MemoryRecord, MemoryScope, Principal, SourceRef, utcnow
@@ -34,7 +35,9 @@ class MemoryStore:
         self._create_schema()
         self.vectors = PersistentFaissIndex(self.path.parent if self.path else None)
         self._ensure_vector_index()
-        self.last_retrieval_stats: dict[str, int] = {"index_candidates": 0, "authorized_records": 0}
+        self.last_retrieval_stats: dict[str, Any] = {
+            "index_candidates": 0, "authorized_records": 0, "diversified": False,
+        }
 
     def close(self) -> None:
         self.db.close()
@@ -211,7 +214,8 @@ class MemoryStore:
         return " AND ".join(clauses), values
 
     def recall(self, query: str, scope: MemoryScope, *, kinds: Iterable[MemoryKind] | None = None,
-               limit: int = 8, include_history: bool = False, expand_neighbors: int = 0) -> list[MemoryRecord]:
+               limit: int = 8, include_history: bool = False, expand_neighbors: int = 0,
+               diversify: bool = False, diversify_lambda: float = 0.7) -> list[MemoryRecord]:
         where, values = self._scope_where(scope)
         if not include_history:
             where += " AND status='current' AND (valid_to IS NULL OR valid_to > ?)"
@@ -235,7 +239,11 @@ class MemoryStore:
         # foreign tenant consuming the first few approximate candidates.
         vector_hits = self.vectors.search(query_embedding, max(128, limit * 16))
         vector_scores = {record_id: score for record_id, score in vector_hits}
-        self.last_retrieval_stats = {"index_candidates": len(vector_hits), "authorized_records": len(rows)}
+        self.last_retrieval_stats = {
+            "index_candidates": len(vector_hits),
+            "authorized_records": len(rows),
+            "diversified": diversify,
+        }
         terms = [term for term in query.lower().replace("'", " ").split() if term.isalnum()]
         # We deliberately score only scope-authorized rows. FTS is a boost, not
         # an authorization mechanism and never gets to choose the tenant.
@@ -246,7 +254,7 @@ class MemoryStore:
                 lexical = {r[0] for r in self.db.execute("SELECT id FROM records_fts WHERE records_fts MATCH ?", (match,))}
             except sqlite3.OperationalError:
                 pass
-        scored = []
+        scored: list[tuple[float, MemoryRecord, list[float]]] = []
         changed = False
         for row in rows:
             vector, stale = self._unpack_embedding(row["embedding_json"])
@@ -262,11 +270,18 @@ class MemoryStore:
             # remains the safe recall fallback for this authorized scope.
             score = vector_scores.get(row["id"], cosine(query_embedding, vector)) + (0.20 if row["id"] in lexical else 0.0)
             score += self._content_quality(row["text"])
-            scored.append((score, self._to_record(row)))
+            scored.append((score, self._to_record(row), vector))
         if changed:
             self.db.commit()
-        scored.sort(key=lambda pair: (-pair[0], pair[1].created_at))
-        selected = [record for _, record in scored[:limit]]
+        scored.sort(key=lambda pair: (-pair[0], pair[1].created_at, pair[1].id))
+        if diversify:
+            pool_size = min(len(scored), max(limit * 4, 32))
+            selected = self._mmr_select(query_embedding, scored[:pool_size], limit=limit,
+                                        lambda_=diversify_lambda)
+            self.last_retrieval_stats["mmr_pool"] = pool_size
+            self.last_retrieval_stats["returned"] = len(selected)
+        else:
+            selected = [record for _, record, _ in scored[:limit]]
         if not expand_neighbors:
             return selected
         seen = {record.id for record in selected}
@@ -288,6 +303,50 @@ class MemoryStore:
                     seen.add(neighbour.id)
                     expanded.append(neighbour)
         return expanded
+
+    @staticmethod
+    def _normalize_source_uri(uri: str) -> str:
+        """Collapse cosmetic URI differences that alias the same document."""
+        parsed = urlparse(uri.strip().lower())
+        path = parsed.path.rstrip("/") or "/"
+        return f"{parsed.scheme}://{parsed.netloc}{path}"
+
+    @staticmethod
+    def _source_identity(record: MemoryRecord) -> str:
+        metadata = record.metadata
+        document_id = metadata.get("document_id")
+        if document_id is not None:
+            version = metadata.get("document_version", "current")
+            return f"doc:{document_id}:v{version}"
+        if record.sources:
+            return MemoryStore._normalize_source_uri(record.sources[0].uri)
+        return record.id
+
+    def _mmr_select(self, query_embedding: list[float],
+                    candidates: list[tuple[float, MemoryRecord, list[float]]], *,
+                    limit: int, lambda_: float) -> list[MemoryRecord]:
+        """Deterministic maximal marginal relevance after scope authorization."""
+        selected: list[MemoryRecord] = []
+        selected_vectors: list[list[float]] = []
+        selected_sources: set[str] = set()
+        pool = list(candidates)
+        while len(selected) < limit and pool:
+            best_idx = -1
+            best_mmr = float("-inf")
+            best_tie = ("", "")
+            for index, (relevance, record, vector) in enumerate(pool):
+                redundancy = max((cosine(vector, chosen) for chosen in selected_vectors), default=0.0)
+                source_key = self._source_identity(record)
+                source_penalty = 0.12 if source_key in selected_sources else 0.0
+                mmr = lambda_ * relevance - (1.0 - lambda_) * redundancy - source_penalty
+                tie = (record.created_at, record.id)
+                if mmr > best_mmr or (mmr == best_mmr and tie < best_tie):
+                    best_mmr, best_idx, best_tie = mmr, index, tie
+            _, pick, pick_vector = pool.pop(best_idx)
+            selected.append(pick)
+            selected_vectors.append(pick_vector)
+            selected_sources.add(self._source_identity(pick))
+        return selected
 
     def _pack_embedding(self, values: list[float]) -> dict[str, object]:
         return {"fingerprint": getattr(self.embedder, "fingerprint", type(self.embedder).__name__), "values": values}
