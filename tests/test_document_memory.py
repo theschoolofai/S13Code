@@ -73,6 +73,8 @@ def test_neighbour_expansion_and_persistent_faiss_scale(tmp_path: Path):
                             expand_neighbors=1)
         assert hits[0].metadata["document_id"] == result["document_id"]
         assert len(hits) >= 2
-        assert store.last_retrieval_stats == {"index_candidates": 128, "authorized_records": 200}
+        assert store.last_retrieval_stats == {
+            "index_candidates": 128, "authorized_records": 200, "diversified": False,
+        }
     finally:
         store.close()

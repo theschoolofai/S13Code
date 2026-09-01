@@ -216,26 +216,14 @@ class S13Runtime:
             corpus_query = bool(re.search(r"\b(papers?|documents?|indexed|corpus)\b", task.input["query"], re.I))
             kinds = ([MemoryKind.DOCUMENT_CHUNK] if corpus_query else
                      [MemoryKind.FACT, MemoryKind.DOCUMENT_CHUNK, MemoryKind.PLAYBOOK, MemoryKind.EPISODE])
-            # Ask the store for a wider candidate pool, then diversify corpus
-            # evidence by source. Otherwise two highly similar DPO chunks can
-            # crowd the CoT and LoRA papers out of a cross-paper question.
-            hits = runtime.memory.recall(task.input["query"], scope, limit=24 if corpus_query else 8,
-                                         kinds=kinds)
+            # Scope-safe diversification happens inside the memory store so
+            # near-duplicate aliases cannot crowd complementary sources out.
+            hits = runtime.memory.recall(task.input["query"], scope, limit=8, kinds=kinds,
+                                         diversify=corpus_query)
             # Never let this very request (or the gateway's audit trail) pose
             # as evidence for its own answer.  Older episodes remain usable.
             hits = [hit for hit in hits if hit.id != inbound_id and hit.metadata.get("run_id") != run_id]
-            if corpus_query:
-                diversified, per_source = [], {}
-                for hit in hits:
-                    source_key = hit.sources[0].uri if hit.sources else hit.id
-                    if per_source.get(source_key, 0) >= 3:
-                        continue
-                    diversified.append(hit)
-                    per_source[source_key] = per_source.get(source_key, 0) + 1
-                    if len(diversified) == 8:
-                        break
-                hits = diversified
-            else:
+            if not corpus_query:
                 # A directly sourced user fact outranks a model-written prior
                 # answer. Episodes remain useful context but must not become
                 # the apparent source of the user's own birthday/preference.
