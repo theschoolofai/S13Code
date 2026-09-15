@@ -188,6 +188,44 @@ class MemoryStore:
         row = self.db.execute("SELECT * FROM records WHERE id=?", (record_id,)).fetchone()
         return self._to_record(row) if row else None
 
+    def forget(self, record_id: str, *, requester_scope: MemoryScope, principal: Principal,
+               reason: str) -> MemoryRecord:
+        """Right-to-be-forgotten: tombstone a record so it can never again
+        surface as answer evidence, while keeping an auditable trace of who
+        asked and why. The row is retained (not deleted) so provenance and
+        compliance audits remain possible; `recall` excludes 'forgotten'
+        records permanently, even with `include_history=True`.
+        """
+        record = self.get(record_id)
+        if record is None:
+            raise ValueError("record does not exist")
+        if record.kind in {MemoryKind.AUDIT, MemoryKind.POLICY}:
+            raise PermissionDenied("audit and policy records cannot be forgotten")
+        self._assert_forget_allowed(record, requester_scope, principal)
+        if record.status == "forgotten":
+            return record  # duplicate forget request: idempotent no-op, no second audit entry
+        self.db.execute("UPDATE records SET status='forgotten', valid_to=? WHERE id=?", (utcnow(), record_id))
+        audit = MemoryRecord(kind=MemoryKind.AUDIT, scope=record.scope,
+                              text=f"forget {record.kind.value} {record.id}: {reason}", sources=[],
+                              principal=Principal("memory-gateway", "gateway"),
+                              metadata={"record_id": record.id, "actor": principal.id, "actor_role": principal.role,
+                                        "reason": reason})
+        self._write(audit, audit=False)
+        self.db.commit()
+        self._ensure_vector_index()
+        return self.get(record_id)
+
+    @staticmethod
+    def _assert_forget_allowed(record: MemoryRecord, requester_scope: MemoryScope, principal: Principal) -> None:
+        if requester_scope.tenant_id != record.scope.tenant_id:
+            raise PermissionDenied("forgetting cannot cross a tenant boundary")
+        if principal.role in {"operator", "system"}:
+            return
+        # A plain agent/user principal may only forget memory it owns: the
+        # full ownership path must match exactly, not just the tenant.
+        if requester_scope != record.scope:
+            raise PermissionDenied("only the exact owning scope may forget its own memory")
+
     @staticmethod
     def _to_record(row: sqlite3.Row) -> MemoryRecord:
         return MemoryRecord(
@@ -216,6 +254,10 @@ class MemoryStore:
         if not include_history:
             where += " AND status='current' AND (valid_to IS NULL OR valid_to > ?)"
             values.append(utcnow())
+        else:
+            # A forgotten record must never resurface as evidence, even when a
+            # caller explicitly asks for supersede/expiry history.
+            where += " AND status != 'forgotten'"
         if kinds:
             kind_values = [k.value for k in kinds]
             where += " AND kind IN (" + ",".join("?" for _ in kind_values) + ")"

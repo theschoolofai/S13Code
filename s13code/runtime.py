@@ -432,6 +432,11 @@ class S13Runtime:
                                    supersedes_id=supersedes_id))
         return {"id": record.id, "status": record.status, "sources": [source.uri for source in record.sources]}
 
+    def forget_fact(self, *, record_id: str, requester_scope: MemoryScope, principal: Principal,
+                    reason: str) -> dict[str, Any]:
+        record = self.memory.forget(record_id, requester_scope=requester_scope, principal=principal, reason=reason)
+        return {"id": record.id, "status": record.status, "reason": reason}
+
     def index_document(self, *, text: str, source_uri: str, scope: MemoryScope, source_author: str) -> dict[str, Any]:
         from s13code.core.memory.chunking import prepare_markdown, semantic_chunks
         prepared, preprocessing = prepare_markdown(text)

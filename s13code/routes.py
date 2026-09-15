@@ -4,7 +4,7 @@ from __future__ import annotations
 from fastapi import APIRouter, HTTPException, Request
 from pydantic import BaseModel, Field
 
-from s13code.core.memory import MemoryKind, MemoryScope, Principal
+from s13code.core.memory import MemoryKind, MemoryScope, PermissionDenied, Principal
 
 router = APIRouter(prefix="/v1/agent", tags=["S13 live agent"])
 
@@ -51,6 +51,13 @@ class SearchBody(ScopeBody):
     kinds: list[MemoryKind] | None = None
 
 
+class ForgetBody(ScopeBody):
+    record_id: str = Field(min_length=1, max_length=128)
+    principal_id: str = Field(min_length=1, max_length=128)
+    principal_role: str = Field(min_length=1, max_length=32)
+    reason: str = Field(min_length=1, max_length=2000)
+
+
 @router.post("/runs")
 async def run(body: RunBody, request: Request):
     runtime = request.app.state.s13_runtime
@@ -94,6 +101,18 @@ async def memory_search(body: SearchBody, request: Request):
     return {"query": body.query, "hits": [{"id": hit.id, "kind": hit.kind.value,
             "text": hit.text, "sources": [source.uri for source in hit.sources],
             "metadata": hit.metadata} for hit in hits]}
+
+
+@router.post("/memory/forget")
+async def forget(body: ForgetBody, request: Request):
+    try:
+        return request.app.state.s13_runtime.forget_fact(
+            record_id=body.record_id, requester_scope=body.scope(),
+            principal=Principal(body.principal_id, body.principal_role), reason=body.reason)
+    except PermissionDenied as error:
+        raise HTTPException(403, str(error)) from error
+    except ValueError as error:
+        raise HTTPException(404, str(error)) from error
 
 
 @router.get("/runs/{run_id}")
