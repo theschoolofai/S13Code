@@ -221,7 +221,10 @@ class MemoryStore:
             raise PermissionDenied("forgetting cannot cross a tenant boundary")
         if principal.role in {"operator", "system"}:
             return
-        # A plain agent/user principal may only forget memory it owns.
+        # A plain agent/user principal may only forget memory it owns: the
+        # full ownership path must match exactly, not just the tenant.
+        if requester_scope != record.scope:
+            raise PermissionDenied("only the exact owning scope may forget its own memory")
 
     @staticmethod
     def _to_record(row: sqlite3.Row) -> MemoryRecord:
