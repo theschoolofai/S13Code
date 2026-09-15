@@ -68,5 +68,56 @@ class MemoryProofTests(unittest.TestCase):
         self.assertIn("second Gemini key provides separate quota", hit.text)
 
 
+class MemoryForgettingTests(unittest.TestCase):
+    """The right-to-be-forgotten workflow: write, authorized recall, an
+    authorized forget, a denied cross-tenant forget, and provenance of the
+    forgetting itself in the audit trail."""
+
+    def setUp(self) -> None:
+        self.store = MemoryStore(embedder=DeterministicEmbedder(256))
+        self.owner_scope = MemoryScope("tenant-a", "project", "user-1")
+        self.owner = Principal("user-1", "agent")
+
+    def tearDown(self) -> None:
+        self.store.close()
+
+    def write_secret(self) -> MemoryRecord:
+        return self.store.write(MemoryRecord(MemoryKind.FACT, self.owner_scope,
+            "My home address is 12 Lake View Road", [SOURCE], self.owner))
+
+    def test_write_then_authorized_forget_removes_evidence_but_keeps_provenance(self) -> None:
+        record = self.write_secret()
+        self.assertEqual(self.store.recall("home address", self.owner_scope)[0].id, record.id)
+
+        forgotten = self.store.forget(record.id, requester_scope=self.owner_scope, principal=self.owner,
+                                       reason="user requested erasure under data policy")
+        self.assertEqual(forgotten.status, "forgotten")
+        self.assertEqual(self.store.recall("home address", self.owner_scope), [])
+        self.assertEqual(self.store.recall("home address", self.owner_scope, include_history=True), [])
+
+        audit = self.store.audit_events(self.owner_scope)
+        forget_entry = next(entry for entry in audit if entry.metadata.get("record_id") == record.id
+                             and "forget" in entry.text)
+        self.assertEqual(forget_entry.metadata["actor"], "user-1")
+        self.assertEqual(forget_entry.metadata["reason"], "user requested erasure under data policy")
+
+    def test_forget_is_denied_across_tenants_even_for_an_operator(self) -> None:
+        record = self.write_secret()
+        operator_other_tenant = MemoryScope("tenant-b", "project", "user-1")
+        with self.assertRaises(PermissionDenied):
+            self.store.forget(record.id, requester_scope=operator_other_tenant,
+                               principal=Principal("ops-1", "operator"), reason="cross tenant sweep")
+        self.assertEqual(self.store.get(record.id).status, "current")
+
+    def test_duplicate_forget_is_idempotent(self) -> None:
+        record = self.write_secret()
+        self.store.forget(record.id, requester_scope=self.owner_scope, principal=self.owner, reason="first")
+        self.store.forget(record.id, requester_scope=self.owner_scope, principal=self.owner, reason="second")
+        audit = self.store.audit_events(self.owner_scope)
+        forget_entries = [entry for entry in audit if entry.metadata.get("record_id") == record.id
+                          and "forget" in entry.text]
+        self.assertEqual(len(forget_entries), 1)
+
+
 if __name__ == "__main__":
     unittest.main()
