@@ -109,6 +109,17 @@ class MemoryForgettingTests(unittest.TestCase):
                                principal=Principal("ops-1", "operator"), reason="cross tenant sweep")
         self.assertEqual(self.store.get(record.id).status, "current")
 
+    def test_forget_cannot_be_used_to_erase_another_users_memory_in_the_same_tenant(self) -> None:
+        """Adversarial case: a second user in the SAME tenant must not be able
+        to forget user-1's private fact just because tenants match."""
+        record = self.write_secret()
+        attacker_scope = MemoryScope("tenant-a", "project", "user-2")
+        with self.assertRaises(PermissionDenied):
+            self.store.forget(record.id, requester_scope=attacker_scope,
+                               principal=Principal("user-2", "agent"), reason="pretend cleanup")
+        self.assertEqual(self.store.get(record.id).status, "current")
+        self.assertEqual(self.store.recall("home address", self.owner_scope)[0].id, record.id)
+
     def test_duplicate_forget_is_idempotent(self) -> None:
         record = self.write_secret()
         self.store.forget(record.id, requester_scope=self.owner_scope, principal=self.owner, reason="first")
