@@ -1,6 +1,7 @@
 """The only S13Code → GLC seam: ordinary authenticated HTTP."""
 from __future__ import annotations
 
+import asyncio
 import os
 from typing import Any
 
@@ -27,9 +28,17 @@ class GatewayClient:
         # independently metered gemini_1..N key pool; S13Code never sees keys.
         if provider := os.getenv("S13_GATEWAY_PROVIDER"):
             payload["provider"] = provider
-        response = await self._client.post(f"{self.base_url}/v1/chat", json=payload)
-        if response.status_code >= 400:
-            raise RuntimeError(f"GLC /v1/chat returned {response.status_code}: {response.text[:500]}")
+            
+        max_retries = 5
+        for attempt in range(1, max_retries + 1):
+            response = await self._client.post(f"{self.base_url}/v1/chat", json=payload)
+            if response.status_code in (429, 503) and attempt < max_retries:
+                await asyncio.sleep(2 ** attempt)
+                continue
+            if response.status_code >= 400:
+                raise RuntimeError(f"GLC /v1/chat returned {response.status_code}: {response.text[:500]}")
+            break
+            
         body = response.json()
         return {"text": body.get("text", ""), "provider": body.get("provider"), "model": body.get("model")}
 
